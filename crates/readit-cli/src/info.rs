@@ -65,7 +65,7 @@ pub fn report(doc: &Document) -> String {
     out
 }
 
-/// The text entries of `/Info`; entries that are not strings are skipped.
+/// The text entries of `/Info`; empty ones and those that are not strings are skipped.
 fn metadata(doc: &Document, out: &mut String) {
     let info = match doc.info() {
         Ok(info) => info,
@@ -76,6 +76,9 @@ fn metadata(doc: &Document, out: &mut String) {
             continue;
         };
         let text = value.to_text();
+        if text.is_empty() {
+            continue;
+        }
         let shown = match DATES.contains(&key) {
             true => format_pdf_date(&text).unwrap_or(text),
             false => text,
@@ -141,7 +144,7 @@ mod tests {
             &[
                 CATALOG,
                 "<< /Type /Pages /Kids [] >>",
-                "<< /ModDate (ayer) /Producer 5 >>",
+                "<< /ModDate (ayer) /Producer 5 /Title () >>",
             ],
             "/Info 3 0 R",
         );
@@ -150,6 +153,10 @@ mod tests {
         assert!(!report.contains("Page size"), "{report}");
         assert!(report.contains("ModDate:        ayer\n"), "{report}");
         assert!(!report.contains("Producer"), "{report}");
+        assert!(
+            !report.contains("Title"),
+            "empty values are skipped: {report}"
+        );
     }
 
     #[test]
