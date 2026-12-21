@@ -1,0 +1,62 @@
+# Glosario
+
+Términos del dominio PDF tal como los usa ReadIT. El código usa el término
+en inglés; aquí se explica en español. Cuando un tipo del código represente uno
+de estos conceptos, debe llevar este mismo nombre.
+
+Referencia: ISO 32000-2 (PDF 2.0).
+
+## Estructura del archivo
+
+| Término | Significado |
+|---|---|
+| **Header** | Primera línea del archivo, `%PDF-x.y`, con la versión. |
+| **Body** | Secuencia de objetos indirectos que forman el documento. |
+| **Cross-reference table (xref)** | Índice que dice en qué byte del archivo empieza cada objeto indirecto. Puede ser una tabla de texto clásica o un *xref stream* comprimido (PDF 1.5+). |
+| **Trailer** | Diccionario al final del archivo que apunta a la raíz del documento (`/Root`) y a la `xref`. |
+| **`startxref`** | Palabra clave cerca del final que da el byte donde empieza la última `xref`. Un lector empieza a leer por aquí. |
+| **Incremental update** | Cambios añadidos al final del archivo con su propia `xref` y trailer, que enlazan con la anterior mediante `/Prev`. |
+
+## Objetos
+
+| Término | Significado |
+|---|---|
+| **Object** | Valor PDF. Hay ocho tipos básicos: null, boolean, number (integer o real), string, name, array, dictionary y stream. |
+| **Name** | Identificador que empieza por `/`, como `/Type`. Se usa como clave de diccionario. |
+| **Dictionary** | Mapa de *names* a objetos, escrito `<< ... >>`. |
+| **Stream** | Diccionario seguido de una secuencia de bytes (`stream ... endstream`), normalmente comprimida. |
+| **Indirect object** | Objeto con identidad propia, `12 0 obj ... endobj`, que se puede referenciar desde otros. |
+| **Object number / generation** | Los dos números que identifican un objeto indirecto (`12` y `0` en el ejemplo). |
+| **Indirect reference** | Puntero a un objeto indirecto, escrito `12 0 R`. |
+| **Object stream** | Stream que contiene varios objetos comprimidos juntos (PDF 1.5+). |
+
+## Streams y filtros
+
+| Término | Significado |
+|---|---|
+| **Filter** | Codificación aplicada a los datos de un stream, indicada en `/Filter`. |
+| **FlateDecode** | Filtro de compresión zlib/deflate. Es el más habitual. |
+| **DecodeParms** | Parámetros de un filtro, como los *predictors* de PNG. |
+
+## Documento y páginas
+
+| Término | Significado |
+|---|---|
+| **Catalog** | Diccionario raíz del documento (`/Type /Catalog`), al que apunta `/Root` del trailer. |
+| **Page tree** | Árbol de nodos `/Pages` cuyas hojas son las páginas (`/Page`). Algunos atributos se heredan de los padres. |
+| **Page** | Una página: su tamaño (`/MediaBox`), sus recursos y su contenido. |
+| **MediaBox / CropBox** | Rectángulos que definen el tamaño físico de la página y la zona visible. |
+| **Resources** | Diccionario con lo que usa el contenido de la página: fuentes, imágenes y otros objetos gráficos. |
+| **Content stream** | Stream con los operadores de dibujo de una página (`m`, `l`, `re`, `f`, `Tj`, …). |
+
+## Renderizado
+
+| Término | Significado |
+|---|---|
+| **Operator / operand** | En un content stream, los operandos van primero y el operador después: `10 20 m` mueve a (10, 20). |
+| **Graphics state** | Estado actual del dibujo: matriz de transformación, colores, grosor de línea, recorte, etc. |
+| **CTM** | *Current Transformation Matrix*: convierte coordenadas de usuario en coordenadas de dispositivo. |
+| **Path** | Figura formada por segmentos y curvas, que luego se rellena o se traza. |
+| **Display list** | Representación intermedia de ReadIT: lista de órdenes de dibujo ya interpretadas, independiente del rasterizador. |
+| **Rasterizer** | Componente que convierte la display list en píxeles. En ReadIT está detrás de un *trait*. |
+| **Tile** | Fragmento rectangular de una página rasterizada que se sube a la GPU como textura. |
