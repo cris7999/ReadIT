@@ -48,6 +48,12 @@ impl PdfString {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// The string read as a text string (metadata, bookmarks...): UTF-16BE
+    /// or UTF-8 with a byte order mark, PDFDocEncoding otherwise.
+    pub fn to_text(&self) -> String {
+        crate::text::decode_text(&self.0)
+    }
 }
 
 /// A mapping from names to objects, written `<< ... >>`.

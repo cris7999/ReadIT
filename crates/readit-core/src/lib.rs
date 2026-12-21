@@ -14,4 +14,5 @@ mod page_tree;
 pub mod parser;
 #[cfg(test)]
 mod test_pdf;
+mod text;
 mod xref;
