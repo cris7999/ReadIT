@@ -22,21 +22,11 @@ struct Inherited {
 /// The walk keeps its own stack instead of recursing, so a hostile tree
 /// tens of thousands of levels deep cannot overflow the thread's stack.
 pub(crate) fn collect_pages(doc: &Document) -> Result<Vec<Page>> {
-    let root = match doc.catalog()?.get("Pages") {
-        Some(Object::Reference(id)) => *id,
-        _ => return Err(Error::new(0, ErrorKind::InvalidPageTree)),
-    };
     let mut pages = Vec::new();
     let mut visited = HashSet::new();
-    let mut pending = vec![(root, Inherited::default())];
+    let mut pending = vec![(root(doc)?, Inherited::default())];
     while let Some((id, inherited)) = pending.pop() {
-        if !visited.insert(id) {
-            return Err(doc.error_at(id, ErrorKind::PageTreeCycle));
-        }
-        let node = match doc.resolve(&Object::Reference(id))? {
-            Object::Dictionary(node) => node,
-            _ => return Err(doc.error_at(id, ErrorKind::InvalidPageTree)),
-        };
+        let node = visit(doc, &mut visited, id)?;
         let attributes = inherit(doc, id, inherited, &node)?;
         match node.get("Kids") {
             Some(kids) => {
@@ -47,6 +37,25 @@ pub(crate) fn collect_pages(doc: &Document) -> Result<Vec<Page>> {
         }
     }
     Ok(pages)
+}
+
+/// The root of the page tree: the reference in the catalog's `/Pages`.
+fn root(doc: &Document) -> Result<ObjectId> {
+    match doc.catalog()?.get("Pages") {
+        Some(Object::Reference(id)) => Ok(*id),
+        _ => Err(Error::new(0, ErrorKind::InvalidPageTree)),
+    }
+}
+
+/// The dictionary of node `id`, the first time the walk reaches it.
+fn visit(doc: &Document, visited: &mut HashSet<ObjectId>, id: ObjectId) -> Result<Dictionary> {
+    if !visited.insert(id) {
+        return Err(doc.error_at(id, ErrorKind::PageTreeCycle));
+    }
+    match doc.resolve(&Object::Reference(id))? {
+        Object::Dictionary(node) => Ok(node),
+        _ => Err(doc.error_at(id, ErrorKind::InvalidPageTree)),
+    }
 }
 
 /// The ids in `/Kids`, which must all be references.
@@ -67,27 +76,38 @@ fn kid_ids(doc: &Document, node: ObjectId, kids: &Object) -> Result<Vec<ObjectId
 fn inherit(
     doc: &Document,
     id: ObjectId,
-    mut inherited: Inherited,
+    inherited: Inherited,
     node: &Dictionary,
 ) -> Result<Inherited> {
-    let invalid = || doc.error_at(id, ErrorKind::InvalidPage);
-    if let Some(media_box) = node.get("MediaBox") {
-        inherited.media_box = Some(rect(doc, media_box)?.ok_or_else(invalid)?);
-    }
-    if let Some(crop_box) = node.get("CropBox") {
-        inherited.crop_box = Some(rect(doc, crop_box)?.ok_or_else(invalid)?);
-    }
-    if let Some(rotate) = node.get("Rotate") {
-        let rotation = match doc.resolve(rotate)? {
-            Object::Integer(degrees) => Rotation::from_degrees(degrees),
-            _ => None,
-        };
-        inherited.rotation = Some(rotation.ok_or_else(invalid)?);
-    }
-    if let Some(resources) = node.get("Resources") {
-        inherited.resources = Some(resources.clone());
-    }
-    Ok(inherited)
+    Ok(Inherited {
+        media_box: own_rect(doc, id, node, "MediaBox")?.or(inherited.media_box),
+        crop_box: own_rect(doc, id, node, "CropBox")?.or(inherited.crop_box),
+        rotation: own_rotation(doc, id, node)?.or(inherited.rotation),
+        resources: node.get("Resources").cloned().or(inherited.resources),
+    })
+}
+
+/// The box `node` sets itself at `key`, if any; malformed is InvalidPage.
+fn own_rect(doc: &Document, id: ObjectId, node: &Dictionary, key: &str) -> Result<Option<Rect>> {
+    let Some(object) = node.get(key) else {
+        return Ok(None);
+    };
+    let rect = rect(doc, object)?.ok_or_else(|| doc.error_at(id, ErrorKind::InvalidPage))?;
+    Ok(Some(rect))
+}
+
+/// The `/Rotate` `node` sets itself, if any; malformed is InvalidPage.
+fn own_rotation(doc: &Document, id: ObjectId, node: &Dictionary) -> Result<Option<Rotation>> {
+    let Some(rotate) = node.get("Rotate") else {
+        return Ok(None);
+    };
+    let rotation = match doc.resolve(rotate)? {
+        Object::Integer(degrees) => Rotation::from_degrees(degrees),
+        _ => None,
+    };
+    rotation
+        .map(Some)
+        .ok_or_else(|| doc.error_at(id, ErrorKind::InvalidPage))
 }
 
 /// A rectangle written as an array of four numbers, or `None`.
@@ -123,7 +143,13 @@ fn leaf(doc: &Document, id: ObjectId, attributes: Inherited) -> Result<Page> {
         },
     };
     let rotation = attributes.rotation.unwrap_or_default();
-    Ok(Page::new(id, media_box, crop_box, rotation, resources))
+    Ok(Page {
+        id,
+        media_box,
+        crop_box,
+        rotation,
+        resources,
+    })
 }
 
 #[cfg(test)]
@@ -164,13 +190,13 @@ mod tests {
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Rotate 90 >>",
         ]);
         assert_eq!(pages.len(), 2);
-        assert_eq!(pages[0].id(), ObjectId::new(3, 0));
-        assert_eq!(pages[0].media_box(), rect(0.0, 0.0, 612.0, 792.0));
-        assert_eq!(pages[0].crop_box(), pages[0].media_box());
-        assert_eq!(pages[0].rotation(), Rotation::Deg0);
-        assert_eq!(pages[1].id(), ObjectId::new(4, 0));
-        assert_eq!(pages[1].media_box(), rect(0.0, 0.0, 100.0, 200.0));
-        assert_eq!(pages[1].rotation(), Rotation::Deg90);
+        assert_eq!(pages[0].id, ObjectId::new(3, 0));
+        assert_eq!(pages[0].media_box, rect(0.0, 0.0, 612.0, 792.0));
+        assert_eq!(pages[0].crop_box, pages[0].media_box);
+        assert_eq!(pages[0].rotation, Rotation::Deg0);
+        assert_eq!(pages[1].id, ObjectId::new(4, 0));
+        assert_eq!(pages[1].media_box, rect(0.0, 0.0, 100.0, 200.0));
+        assert_eq!(pages[1].rotation, Rotation::Deg90);
     }
 
     #[test]
@@ -184,14 +210,14 @@ mod tests {
             "<< /Type /Page /Resources << /Font << >> >> >>",
             "<< /ProcSet [/PDF] >>",
         ]);
-        let ids: Vec<u32> = pages.iter().map(|p| p.id().number).collect();
+        let ids: Vec<u32> = pages.iter().map(|p| p.id.number).collect();
         assert_eq!(ids, [4, 5]);
-        assert_eq!(pages[0].rotation(), Rotation::Deg270);
-        assert_eq!(pages[0].crop_box(), rect(10.0, 10.0, 490.0, 490.0));
-        assert!(pages[0].resources().get("ProcSet").is_some());
-        assert_eq!(pages[1].rotation(), Rotation::Deg180);
-        assert!(pages[1].resources().get("Font").is_some());
-        assert!(pages[1].resources().get("ProcSet").is_none());
+        assert_eq!(pages[0].rotation, Rotation::Deg270);
+        assert_eq!(pages[0].crop_box, rect(10.0, 10.0, 490.0, 490.0));
+        assert!(pages[0].resources.get("ProcSet").is_some());
+        assert_eq!(pages[1].rotation, Rotation::Deg180);
+        assert!(pages[1].resources.get("Font").is_some());
+        assert!(pages[1].resources.get("ProcSet").is_none());
     }
 
     #[test]
@@ -201,8 +227,8 @@ mod tests {
             "<< /Type /Pages /Kids [3 0 R] >>",
             "<< /Type /Page >>",
         ]);
-        assert_eq!(pages[0].media_box(), rect(0.0, 0.0, 612.0, 792.0));
-        assert!(pages[0].resources().is_empty());
+        assert_eq!(pages[0].media_box, rect(0.0, 0.0, 612.0, 792.0));
+        assert!(pages[0].resources.is_empty());
     }
 
     #[test]
@@ -212,7 +238,7 @@ mod tests {
             "<< /Type /Pages /Kids [3 0 R] >>",
             "<< /Type /Page /Resources 9 0 R >>",
         ]);
-        assert!(pages[0].resources().is_empty());
+        assert!(pages[0].resources.is_empty());
     }
 
     #[test]
@@ -226,7 +252,7 @@ mod tests {
         objects.push("<< /Type /Page >>");
         let pages = pages(&objects);
         assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0].id(), ObjectId::new(DEPTH + 3, 0));
+        assert_eq!(pages[0].id, ObjectId::new(DEPTH + 3, 0));
     }
 
     #[test]
@@ -281,6 +307,6 @@ mod tests {
             "<< /Type /Pages /Kids [3 0 R] >>",
             "<< /Type /Page /MediaBox [0 0 595.5 842.25] >>",
         ]);
-        assert_eq!(pages[0].media_box(), rect(0.0, 0.0, 595.5, 842.25));
+        assert_eq!(pages[0].media_box, rect(0.0, 0.0, 595.5, 842.25));
     }
 }

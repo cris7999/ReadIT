@@ -3,55 +3,18 @@
 use crate::object::{Dictionary, ObjectId};
 
 /// One page, with the attributes it inherits from the page tree applied.
+/// A plain value: its boxes and rotation are valid by construction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
-    id: ObjectId,
-    media_box: Rect,
-    crop_box: Rect,
-    rotation: Rotation,
-    resources: Dictionary,
-}
-
-impl Page {
-    pub(crate) fn new(
-        id: ObjectId,
-        media_box: Rect,
-        crop_box: Rect,
-        rotation: Rotation,
-        resources: Dictionary,
-    ) -> Self {
-        Self {
-            id,
-            media_box,
-            crop_box,
-            rotation,
-            resources,
-        }
-    }
-
     /// The page object's id.
-    pub fn id(&self) -> ObjectId {
-        self.id
-    }
-
+    pub id: ObjectId,
     /// The physical size of the page.
-    pub fn media_box(&self) -> Rect {
-        self.media_box
-    }
-
+    pub media_box: Rect,
     /// The visible part of the page; the media box when the file sets none.
-    pub fn crop_box(&self) -> Rect {
-        self.crop_box
-    }
-
-    pub fn rotation(&self) -> Rotation {
-        self.rotation
-    }
-
+    pub crop_box: Rect,
+    pub rotation: Rotation,
     /// Fonts, images and other resources the content uses; empty if none.
-    pub fn resources(&self) -> &Dictionary {
-        &self.resources
-    }
+    pub resources: Dictionary,
 }
 
 /// A rectangle in default user space units, with `left <= right` and

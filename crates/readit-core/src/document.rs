@@ -447,7 +447,7 @@ mod tests {
         ));
         let pages = doc.pages().expect("should have pages");
         assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0].id(), ObjectId::new(3, 0));
+        assert_eq!(pages[0].id, ObjectId::new(3, 0));
     }
 
     #[test]

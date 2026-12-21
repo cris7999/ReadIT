@@ -45,7 +45,7 @@ pub fn report(doc: &Document) -> String {
         Ok(pages) => {
             line(&mut out, "Pages", pages.len());
             if let Some(first) = pages.first() {
-                let (width, height) = (first.crop_box().width(), first.crop_box().height());
+                let (width, height) = (first.crop_box.width(), first.crop_box.height());
                 let size = format!(
                     "{} x {} pt ({} x {} mm)",
                     trimmed(width, 2),
@@ -54,7 +54,7 @@ pub fn report(doc: &Document) -> String {
                     trimmed(height * MM_PER_POINT, 1)
                 );
                 line(&mut out, "Page size", size);
-                line(&mut out, "Page rotation", first.rotation().degrees());
+                line(&mut out, "Page rotation", first.rotation.degrees());
             }
         }
         Err(error) => line(&mut out, "Pages", format!("error: {error}")),
