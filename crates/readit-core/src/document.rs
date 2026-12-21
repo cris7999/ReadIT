@@ -1,7 +1,8 @@
 //! A PDF document: the entry point of the crate (ISO 32000-2 §7.5).
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::object::{Dictionary, IndirectValue, Object, ObjectId};
+use crate::filter::{self, Filter};
+use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
 use crate::page::Page;
 use crate::page_tree::collect_pages;
 use crate::parser::parse_indirect;
@@ -104,6 +105,18 @@ impl Document {
         collect_pages(self)
     }
 
+    /// The data of `stream`, with its `/Filter` chain applied.
+    pub fn decode_stream(&self, stream: &Stream) -> Result<Vec<u8>> {
+        let filters = match stream.dict.get("Filter") {
+            None => Vec::new(),
+            Some(names) => match self.resolve(names)? {
+                Object::Array(names) => names.iter().map(filter).collect::<Result<_>>()?,
+                name => vec![filter(&name)?],
+            },
+        };
+        filter::decode(&stream.data, &filters, filter::MAX_DECODED)
+    }
+
     /// An error located at the start of object `id`, or at 0 if it has none.
     pub(crate) fn error_at(&self, id: ObjectId, kind: ErrorKind) -> Error {
         let offset = match self.xref.get(id.number) {
@@ -111,6 +124,16 @@ impl Document {
             _ => 0,
         };
         Error::new(offset, kind)
+    }
+}
+
+/// The filter a `/Filter` entry names, in full or abbreviated form.
+fn filter(name: &Object) -> Result<Filter> {
+    match name {
+        Object::Name(name) if matches!(name.as_bytes(), b"FlateDecode" | b"Fl") => {
+            Ok(Filter::Flate)
+        }
+        _ => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
     }
 }
 
@@ -278,5 +301,50 @@ mod tests {
             kind(pdf(&["(not a dictionary)"])),
             ErrorKind::InvalidCatalog
         );
+    }
+
+    fn stream(dict: &str, data: &[u8]) -> Stream {
+        let Ok(Object::Dictionary(dict)) = crate::parser::parse_object(dict.as_bytes()) else {
+            panic!("test dictionary should parse");
+        };
+        Stream {
+            dict,
+            data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn decode_stream_applies_the_filters_it_names() {
+        let doc = open(two_objects());
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(b"data", 6);
+        let twice = miniz_oxide::deflate::compress_to_vec_zlib(&zlib, 6);
+        let cases = [
+            ("<< >>", b"data".to_vec()),
+            ("<< /Filter /FlateDecode >>", zlib.clone()),
+            ("<< /Filter /Fl >>", zlib.clone()),
+            ("<< /Filter [/FlateDecode /Fl] >>", twice),
+        ];
+        for (dict, data) in cases {
+            assert_eq!(
+                doc.decode_stream(&stream(dict, &data)),
+                Ok(b"data".to_vec()),
+                "{dict}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_stream_rejects_filters_it_does_not_know() {
+        let doc = open(two_objects());
+        for dict in [
+            "<< /Filter /LZWDecode >>",
+            "<< /Filter 5 >>",
+            "<< /Filter [/FlateDecode 5] >>",
+        ] {
+            let error = doc
+                .decode_stream(&stream(dict, b""))
+                .expect_err("unsupported");
+            assert_eq!(error.kind, ErrorKind::UnsupportedFilter, "{dict}");
+        }
     }
 }

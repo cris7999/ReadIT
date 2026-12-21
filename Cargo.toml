@@ -15,3 +15,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Pure Rust, no unsafe: inflates FlateDecode streams.
+miniz_oxide = "0.9.1"

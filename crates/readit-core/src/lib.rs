@@ -5,6 +5,7 @@
 
 pub mod document;
 pub mod error;
+mod filter;
 mod lexer;
 pub mod object;
 pub mod page;

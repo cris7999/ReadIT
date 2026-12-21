@@ -40,6 +40,12 @@ pub enum ErrorKind {
     PageTreeCycle,
     /// A page attribute (`/MediaBox`, `/CropBox`, `/Rotate`, `/Resources`) is malformed.
     InvalidPage,
+    /// `/Filter` names a filter ReadIT does not implement, or is malformed.
+    UnsupportedFilter,
+    /// FlateDecode data is not valid zlib.
+    InvalidFlate,
+    /// A stream decodes to more bytes than the limit allows.
+    DecodedTooLarge,
 }
 
 impl Error {
