@@ -36,7 +36,7 @@ Requisitos: Rust estable (`rustup`).
 
 ```sh
 cargo build --workspace
-cargo test --workspace
+bash scripts/check.sh   # formato, clippy y tests: lo mismo que ejecuta la CI
 ```
 
 ## Documentación
