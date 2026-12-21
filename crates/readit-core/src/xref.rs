@@ -1,9 +1,11 @@
 //! Cross-reference table: where each indirect object lives (ISO 32000-2 §7.5.4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::error::Result;
-use crate::object::Dictionary;
+use crate::error::{Error, ErrorKind, Result};
+use crate::lexer::{Lexer, Token};
+use crate::object::{Dictionary, Object};
+use crate::parser::Parser;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum XrefEntry {
@@ -29,15 +31,125 @@ impl Xref {
 }
 
 /// Reads `startxref` and follows the chain of xref sections through `/Prev`.
-pub(crate) fn load_xref(_bytes: &[u8]) -> Result<Xref> {
-    todo!("xref not implemented")
+pub(crate) fn load_xref(bytes: &[u8]) -> Result<Xref> {
+    let mut offset = start_xref(bytes)?;
+    let mut visited = HashSet::new();
+    let mut entries = HashMap::new();
+    let mut newest_trailer = None;
+    loop {
+        if !visited.insert(offset) {
+            return Err(Error::new(offset, ErrorKind::XrefLoop));
+        }
+        let section = read_section(bytes, offset)?;
+        for (number, entry) in section.entries {
+            entries.entry(number).or_insert(entry);
+        }
+        let prev = prev_offset(&section.trailer, offset)?;
+        newest_trailer.get_or_insert(section.trailer);
+        match prev {
+            Some(prev) => offset = prev,
+            None => break,
+        }
+    }
+    let trailer = newest_trailer.unwrap_or_default();
+    Ok(Xref { entries, trailer })
+}
+
+/// The offset written after the last `startxref` keyword of the file.
+fn start_xref(bytes: &[u8]) -> Result<usize> {
+    const KEYWORD: &[u8] = b"startxref";
+    let missing = || Error::new(bytes.len(), ErrorKind::MissingStartXref);
+    let keyword = bytes
+        .windows(KEYWORD.len())
+        .rposition(|w| w == KEYWORD)
+        .ok_or_else(missing)?;
+    let mut lexer = Lexer::new(bytes, keyword + KEYWORD.len());
+    match lexer.next_token() {
+        Ok(Some(Token::Integer(n))) => usize::try_from(n).map_err(|_| missing()),
+        _ => Err(missing()),
+    }
+}
+
+/// One `xref ... trailer << >>` section, as written in the file.
+struct Section {
+    entries: Vec<(u32, XrefEntry)>,
+    trailer: Dictionary,
+}
+
+fn read_section(bytes: &[u8], offset: usize) -> Result<Section> {
+    let mut lexer = Lexer::new(bytes, offset);
+    match lexer.next_token() {
+        Ok(Some(Token::Keyword(b"xref"))) => {}
+        _ => return Err(Error::new(offset, ErrorKind::InvalidXref)),
+    }
+    let mut entries = Vec::new();
+    loop {
+        let start = lexer.pos();
+        match lexer.next_token() {
+            Ok(Some(Token::Keyword(b"trailer"))) => break,
+            Ok(Some(Token::Integer(first))) => {
+                let count = expect_integer(&mut lexer)?;
+                read_subsection(&mut lexer, first, count, &mut entries)?;
+            }
+            _ => return Err(Error::new(start, ErrorKind::InvalidXref)),
+        }
+    }
+    let trailer = match Parser::new(bytes, lexer.pos()).object()? {
+        Object::Dictionary(dict) => dict,
+        _ => return Err(Error::new(lexer.pos(), ErrorKind::InvalidXref)),
+    };
+    Ok(Section { entries, trailer })
+}
+
+/// `count` rows of `offset generation n|f`, numbered from `first`.
+fn read_subsection(
+    lexer: &mut Lexer<'_>,
+    first: i64,
+    count: i64,
+    entries: &mut Vec<(u32, XrefEntry)>,
+) -> Result<()> {
+    for i in 0..count {
+        let start = lexer.pos();
+        let invalid = || Error::new(start, ErrorKind::InvalidXref);
+        let number = first
+            .checked_add(i)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        let offset = usize::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
+        let generation = u16::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
+        let entry = match lexer.next_token() {
+            Ok(Some(Token::Keyword(b"n"))) => XrefEntry::InUse { offset, generation },
+            Ok(Some(Token::Keyword(b"f"))) => XrefEntry::Free,
+            _ => return Err(invalid()),
+        };
+        entries.push((number, entry));
+    }
+    Ok(())
+}
+
+fn expect_integer(lexer: &mut Lexer<'_>) -> Result<i64> {
+    let start = lexer.pos();
+    match lexer.next_token() {
+        Ok(Some(Token::Integer(n))) => Ok(n),
+        _ => Err(Error::new(start, ErrorKind::InvalidXref)),
+    }
+}
+
+/// `/Prev` of a trailer: the offset of the previous xref section, if any.
+fn prev_offset(trailer: &Dictionary, section: usize) -> Result<Option<usize>> {
+    match trailer.get("Prev") {
+        None => Ok(None),
+        Some(Object::Integer(n)) => usize::try_from(*n)
+            .map(Some)
+            .map_err(|_| Error::new(section, ErrorKind::InvalidXref)),
+        Some(_) => Err(Error::new(section, ErrorKind::InvalidXref)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
-    use crate::object::{Object, ObjectId};
+    use crate::object::ObjectId;
     use crate::test_pdf::{pdf, update};
 
     fn offset_of(bytes: &[u8], needle: &[u8]) -> usize {
@@ -104,6 +216,69 @@ mod tests {
         assert_eq!(
             kind(b"%PDF-1.7\nstartxref\n99999\n%%EOF"),
             ErrorKind::InvalidXref
+        );
+    }
+
+    /// A file whose only xref section, at offset 0, is `section`.
+    fn only_section(section: &str) -> Vec<u8> {
+        format!("{section}\nstartxref\n0\n%%EOF").into_bytes()
+    }
+
+    #[test]
+    fn malformed_sections_are_rejected() {
+        let row = "0 1\n0000000000 65535 f";
+        let cases = [
+            (
+                "no subsection header",
+                "xref\nfoo\ntrailer\n<< >>".to_string(),
+            ),
+            (
+                "trailer is not a dictionary",
+                "xref\ntrailer\n[ ]".to_string(),
+            ),
+            (
+                "row keyword is not n or f",
+                "xref\n0 1\n0000000000 65535 x\ntrailer\n<< >>".to_string(),
+            ),
+            (
+                "row offset is not a number",
+                "xref\n0 1\nabc 65535 f\ntrailer\n<< >>".to_string(),
+            ),
+            (
+                "subsection starts at object -1",
+                "xref\n-1 1\n0000000000 65535 f\ntrailer\n<< >>".to_string(),
+            ),
+            (
+                "generation does not fit",
+                "xref\n0 1\n0000000000 70000 f\ntrailer\n<< >>".to_string(),
+            ),
+            (
+                "negative /Prev",
+                format!("xref\n{row}\ntrailer\n<< /Prev -5 >>"),
+            ),
+            (
+                "/Prev is not a number",
+                format!("xref\n{row}\ntrailer\n<< /Prev /Foo >>"),
+            ),
+        ];
+        for (why, section) in cases {
+            assert_eq!(
+                kind(&only_section(&section)),
+                ErrorKind::InvalidXref,
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn startxref_without_a_number_is_missing() {
+        assert_eq!(
+            kind(b"%PDF-1.7\nstartxref\nfoo\n%%EOF"),
+            ErrorKind::MissingStartXref
+        );
+        assert_eq!(
+            kind(b"%PDF-1.7\nstartxref\n-1\n%%EOF"),
+            ErrorKind::MissingStartXref
         );
     }
 

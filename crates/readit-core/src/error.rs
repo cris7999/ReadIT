@@ -18,6 +18,16 @@ pub enum ErrorKind {
     DictionaryKeyNotName,
     TooDeeplyNested,
     UnterminatedStream,
+    /// No `startxref` keyword followed by an offset near the end of the file.
+    MissingStartXref,
+    /// An xref section or its trailer is not where or what it should be.
+    InvalidXref,
+    /// The `/Prev` chain of xref sections visits the same offset twice.
+    XrefLoop,
+    /// The file does not start with a `%PDF-x.y` header.
+    InvalidHeader,
+    /// The xref points to an object whose `N G obj` names another object.
+    ObjectIdMismatch,
 }
 
 impl Error {

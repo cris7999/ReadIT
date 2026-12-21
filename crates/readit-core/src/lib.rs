@@ -3,7 +3,11 @@
 //! This crate knows nothing about windows or graphics. Untrusted bytes are
 //! parsed once at its boundary; everything inside works on validated types.
 
+pub mod document;
 pub mod error;
 mod lexer;
 pub mod object;
 pub mod parser;
+#[cfg(test)]
+mod test_pdf;
+mod xref;
