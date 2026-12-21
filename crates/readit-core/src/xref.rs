@@ -3,14 +3,24 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::filter;
 use crate::lexer::{Lexer, Token};
-use crate::object::{Dictionary, Object};
-use crate::parser::Parser;
+use crate::object::{Dictionary, IndirectValue, Object};
+use crate::parser::{Parser, parse_indirect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum XrefEntry {
     Free,
-    InUse { offset: usize, generation: u16 },
+    InUse {
+        offset: usize,
+        generation: u16,
+    },
+    /// Object `index` of the object stream whose object number is `stream`
+    /// (PDF 1.5+); its generation is always 0.
+    Compressed {
+        stream: u32,
+        index: u32,
+    },
 }
 
 /// Every xref section of the file merged, newest first, plus the newest trailer.
@@ -76,12 +86,18 @@ struct Section {
     trailer: Dictionary,
 }
 
+/// A classic `xref` table or, since PDF 1.5, a cross-reference stream.
 fn read_section(bytes: &[u8], offset: usize) -> Result<Section> {
     let mut lexer = Lexer::new(bytes, offset);
     match lexer.next_token() {
-        Ok(Some(Token::Keyword(b"xref"))) => {}
-        _ => return Err(Error::new(offset, ErrorKind::InvalidXref)),
+        Ok(Some(Token::Keyword(b"xref"))) => read_table(bytes, lexer),
+        Ok(Some(Token::Integer(_))) => read_xref_stream(bytes, offset),
+        _ => Err(Error::new(offset, ErrorKind::InvalidXref)),
     }
+}
+
+/// The rows of a classic table, from just after its `xref` keyword.
+fn read_table(bytes: &[u8], mut lexer: Lexer<'_>) -> Result<Section> {
     let mut entries = Vec::new();
     loop {
         let start = lexer.pos();
@@ -99,6 +115,114 @@ fn read_section(bytes: &[u8], offset: usize) -> Result<Section> {
         _ => return Err(Error::new(lexer.pos(), ErrorKind::InvalidXref)),
     };
     Ok(Section { entries, trailer })
+}
+
+/// Widest field a cross-reference stream row may have: 8 bytes, a `u64`.
+const MAX_FIELD_WIDTH: usize = 8;
+
+/// A cross-reference stream (ISO 32000-2 §7.5.8): binary rows described by
+/// `/W` and `/Index`, its dictionary doubling as the trailer.
+fn read_xref_stream(bytes: &[u8], offset: usize) -> Result<Section> {
+    let invalid = || Error::new(offset, ErrorKind::InvalidXref);
+    let stream = match parse_indirect(bytes, offset) {
+        Ok((_, IndirectValue::Stream(stream))) => stream,
+        _ => return Err(invalid()),
+    };
+    let is_xref =
+        matches!(stream.dict.get("Type"), Some(Object::Name(t)) if t.as_bytes() == b"XRef");
+    let widths = field_widths(&stream.dict)
+        .filter(|_| is_xref)
+        .ok_or_else(invalid)?;
+    let subsections = subsections(&stream.dict).ok_or_else(invalid)?;
+    let data = filter::decode_stream(&stream, &|entry| Ok(entry.clone()))?;
+    let row_len: usize = widths.iter().sum();
+    let total = subsections
+        .iter()
+        .try_fold(0usize, |total, (_, count)| total.checked_add(*count))
+        .filter(|total| {
+            total
+                .checked_mul(row_len)
+                .is_some_and(|len| len <= data.len())
+        })
+        .ok_or_else(invalid)?;
+    let mut rows = data.chunks_exact(row_len);
+    let mut entries = Vec::with_capacity(total);
+    for (first, count) in subsections {
+        for (number, row) in (first..).zip(rows.by_ref().take(count)) {
+            entries.push((number, stream_entry(row, widths).ok_or_else(invalid)?));
+        }
+    }
+    Ok(Section {
+        entries,
+        trailer: stream.dict,
+    })
+}
+
+/// `/W`: the byte widths of the three fields of a row, not all zero.
+fn field_widths(dict: &Dictionary) -> Option<[usize; 3]> {
+    let Some(Object::Array(items)) = dict.get("W") else {
+        return None;
+    };
+    let widths: Vec<usize> = items
+        .iter()
+        .map(|item| match item {
+            Object::Integer(w) => usize::try_from(*w).ok().filter(|w| *w <= MAX_FIELD_WIDTH),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let widths: [usize; 3] = widths.try_into().ok()?;
+    (widths.iter().sum::<usize>() > 0).then_some(widths)
+}
+
+/// `/Index` as (first object, count) pairs, or `[0 /Size]` without it.
+fn subsections(dict: &Dictionary) -> Option<Vec<(u32, usize)>> {
+    let numbers: Vec<i64> = match (dict.get("Index"), dict.get("Size")) {
+        (Some(Object::Array(items)), _) => items
+            .iter()
+            .map(|item| match item {
+                Object::Integer(n) => Some(*n),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        (None, Some(Object::Integer(size))) => vec![0, *size],
+        _ => return None,
+    };
+    if numbers.len() % 2 != 0 {
+        return None;
+    }
+    numbers
+        .chunks_exact(2)
+        .map(|pair| {
+            let first = u32::try_from(pair[0]).ok()?;
+            let count = u32::try_from(pair[1]).ok()?;
+            first.checked_add(count)?;
+            Some((first, usize::try_from(count).ok()?))
+        })
+        .collect()
+}
+
+/// One row: type (1 when `/W` gives it no bytes), then two fields.
+fn stream_entry(row: &[u8], widths: [usize; 3]) -> Option<XrefEntry> {
+    let (kind, rest) = row.split_at(widths[0]);
+    let (second, third) = rest.split_at(widths[1]);
+    let kind = if widths[0] == 0 { 1 } else { big_endian(kind) };
+    let (second, third) = (big_endian(second), big_endian(third));
+    Some(match kind {
+        0 => XrefEntry::Free,
+        1 => XrefEntry::InUse {
+            offset: usize::try_from(second).ok()?,
+            generation: u16::try_from(third).ok()?,
+        },
+        2 => XrefEntry::Compressed {
+            stream: u32::try_from(second).ok()?,
+            index: u32::try_from(third).ok()?,
+        },
+        _ => XrefEntry::Free,
+    })
+}
+
+fn big_endian(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |n, b| (n << 8) | u64::from(*b))
 }
 
 /// `count` rows of `offset generation n|f`, numbered from `first`.
@@ -150,7 +274,7 @@ fn prev_offset(trailer: &Dictionary, section: usize) -> Result<Option<usize>> {
 mod tests {
     use super::*;
     use crate::object::ObjectId;
-    use crate::test_pdf::{offset_of, pdf, update};
+    use crate::test_pdf::{modern_pdf, offset_of, pdf, raw_xref_stream, update};
 
     fn kind(bytes: &[u8]) -> ErrorKind {
         load_xref(bytes).expect_err("should fail").kind
@@ -280,5 +404,105 @@ mod tests {
         let bytes =
             b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Prev 0 >>\nstartxref\n0\n%%EOF";
         assert_eq!(kind(bytes), ErrorKind::XrefLoop);
+    }
+
+    fn in_use(offset: usize) -> Option<XrefEntry> {
+        Some(XrefEntry::InUse {
+            offset,
+            generation: 0,
+        })
+    }
+
+    #[test]
+    fn xref_stream_maps_direct_and_compressed_objects() {
+        let bytes = modern_pdf(&["<< /Type /Catalog >>"], &["(a)", "(b)"]);
+        let xref = load_xref(&bytes).expect("should load");
+        assert_eq!(xref.get(0), Some(XrefEntry::Free));
+        assert_eq!(xref.get(1), in_use(offset_of(&bytes, b"1 0 obj")));
+        assert_eq!(
+            xref.get(2),
+            Some(XrefEntry::Compressed {
+                stream: 4,
+                index: 0
+            })
+        );
+        assert_eq!(
+            xref.get(3),
+            Some(XrefEntry::Compressed {
+                stream: 4,
+                index: 1
+            })
+        );
+        assert_eq!(xref.get(4), in_use(offset_of(&bytes, b"4 0 obj")));
+        assert_eq!(xref.get(5), in_use(offset_of(&bytes, b"5 0 obj")));
+        assert_eq!(xref.get(6), None);
+        assert_eq!(
+            xref.trailer().get("Root"),
+            Some(&Object::Reference(ObjectId::new(1, 0)))
+        );
+    }
+
+    #[test]
+    fn xref_stream_rows_follow_w_and_index() {
+        let rows = [1, 0, 9, 3, 0, 0, 0, 0, 2, 0, 7, 1];
+        let xref = load_xref(&raw_xref_stream("/W [1 2 1] /Index [5 1 9 2]", &rows)).expect("load");
+        assert_eq!(
+            xref.get(5),
+            Some(XrefEntry::InUse {
+                offset: 9,
+                generation: 3
+            })
+        );
+        assert_eq!(xref.get(9), Some(XrefEntry::Free));
+        assert_eq!(
+            xref.get(10),
+            Some(XrefEntry::Compressed {
+                stream: 7,
+                index: 1
+            })
+        );
+        assert_eq!(xref.get(0), None);
+    }
+
+    #[test]
+    fn xref_stream_defaults_type_one_and_index_from_size() {
+        let xref = load_xref(&raw_xref_stream("/W [0 2 0] /Size 2", &[0, 9, 0, 20])).expect("load");
+        assert_eq!(xref.get(0), in_use(9));
+        assert_eq!(xref.get(1), in_use(20));
+    }
+
+    #[test]
+    fn xref_stream_reads_unknown_types_as_free() {
+        let xref = load_xref(&raw_xref_stream("/W [1 1 1] /Size 1", &[7, 5, 5])).expect("load");
+        assert_eq!(xref.get(0), Some(XrefEntry::Free));
+    }
+
+    #[test]
+    fn malformed_xref_streams_are_rejected() {
+        let cases: [(&str, &[u8]); 11] = [
+            ("/Size 1", &[1, 9, 0]),
+            ("/W [1 1] /Size 1", &[1, 9, 0]),
+            ("/W [1 9 1] /Size 1", &[0; 11]),
+            ("/W [1 -1 1] /Size 1", &[1, 9, 0]),
+            ("/W [0 0 0] /Size 1", &[]),
+            ("/W [1 1 1] /Size 3", &[1, 9, 0]),
+            ("/W [1 1 1]", &[1, 9, 0]),
+            ("/W [1 1 1] /Index [0]", &[1, 9, 0]),
+            ("/W [1 1 1] /Index [0 2147483648]", &[1, 9, 0]),
+            ("/W [1 1 1] /Index [9223372036854775807 1]", &[1, 9, 0]),
+            ("/W [1 1 3] /Size 1", &[1, 9, 1, 0, 0]),
+        ];
+        for (entries, rows) in cases {
+            let bytes = raw_xref_stream(entries, rows);
+            assert_eq!(kind(&bytes), ErrorKind::InvalidXref, "{entries}");
+        }
+    }
+
+    #[test]
+    fn something_else_at_startxref_is_rejected() {
+        let bytes = b"%PDF-1.7\n1 0 obj\n(not a stream)\nendobj\nstartxref\n9\n%%EOF";
+        assert_eq!(kind(bytes), ErrorKind::InvalidXref);
+        let not_xref = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Length 0 >>\nstream\n\nendstream\nendobj\nstartxref\n9\n%%EOF";
+        assert_eq!(kind(not_xref), ErrorKind::InvalidXref);
     }
 }
