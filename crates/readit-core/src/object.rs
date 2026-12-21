@@ -67,6 +67,11 @@ impl Dictionary {
         self.0.get(&Name::from(key))
     }
 
+    /// Whether `/Type` is the name `type_name`, as in `/Type /XRef`.
+    pub fn has_type(&self, type_name: &str) -> bool {
+        matches!(self.get("Type"), Some(Object::Name(name)) if name.as_bytes() == type_name.as_bytes())
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -108,4 +113,20 @@ pub enum Object {
     Array(Vec<Object>),
     Dictionary(Dictionary),
     Reference(ObjectId),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_type_compares_the_type_entry_by_name() {
+        let mut dict = Dictionary::new();
+        assert!(!dict.has_type("XRef"));
+        dict.insert(Name::new("Type"), Object::Name(Name::new("XRef")));
+        assert!(dict.has_type("XRef"));
+        assert!(!dict.has_type("ObjStm"));
+        dict.insert(Name::new("Type"), Object::String(PdfString::new("XRef")));
+        assert!(!dict.has_type("XRef"));
+    }
 }

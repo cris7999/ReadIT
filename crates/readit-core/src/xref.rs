@@ -136,8 +136,7 @@ fn read_xref_stream(bytes: &[u8], offset: usize) -> Result<Section> {
         Ok((_, IndirectValue::Stream(stream))) => stream,
         _ => return Err(invalid()),
     };
-    let is_xref =
-        matches!(stream.dict.get("Type"), Some(Object::Name(t)) if t.as_bytes() == b"XRef");
+    let is_xref = stream.dict.has_type("XRef");
     let widths = field_widths(&stream.dict)
         .filter(|_| is_xref)
         .ok_or_else(invalid)?;
@@ -216,7 +215,6 @@ fn stream_entry(row: &[u8], widths: [usize; 3]) -> Option<XrefEntry> {
     let kind = if widths[0] == 0 { 1 } else { big_endian(kind) };
     let (second, third) = (big_endian(second), big_endian(third));
     Some(match kind {
-        0 => XrefEntry::Free,
         1 => XrefEntry::InUse {
             offset: usize::try_from(second).ok()?,
             generation: u16::try_from(third).ok()?,
@@ -225,12 +223,16 @@ fn stream_entry(row: &[u8], widths: [usize; 3]) -> Option<XrefEntry> {
             stream: u32::try_from(second).ok()?,
             index: u32::try_from(third).ok()?,
         },
+        // Type 0 is a free object; any other type reads as null: free too.
         _ => XrefEntry::Free,
     })
 }
 
+/// A field of at most `MAX_FIELD_WIDTH` bytes, most significant first.
 fn big_endian(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0, |n, b| (n << 8) | u64::from(*b))
+    let mut padded = [0; MAX_FIELD_WIDTH];
+    padded[MAX_FIELD_WIDTH - bytes.len()..].copy_from_slice(bytes);
+    u64::from_be_bytes(padded)
 }
 
 /// `count` rows of `offset generation n|f`, numbered from `first`.

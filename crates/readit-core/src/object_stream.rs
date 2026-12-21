@@ -14,8 +14,7 @@ pub(crate) fn packed_object(
     index: u32,
 ) -> Result<Object> {
     let invalid = || Error::new(0, ErrorKind::InvalidObjectStream);
-    let is_object_stream =
-        matches!(dict.get("Type"), Some(Object::Name(t)) if t.as_bytes() == b"ObjStm");
+    let is_object_stream = dict.has_type("ObjStm");
     let count = non_negative(dict.get("N"))
         .filter(|_| is_object_stream)
         .ok_or_else(invalid)?;
@@ -109,6 +108,18 @@ mod tests {
     fn malformed_object_streams_are_rejected() {
         let cases = [
             ("index past /N", valid(), DATA, 2),
+            (
+                "index equal to /N",
+                dict(&format!("/N 1 /First {FIRST}")),
+                DATA,
+                1,
+            ),
+            (
+                "offset at the end",
+                dict("/N 2 /First 11"),
+                b"10 0 11 11 (ten) [1 2]".as_slice(),
+                1,
+            ),
             ("not an /ObjStm", dict_without_type(), DATA, 0),
             ("no /N", dict(&format!("/First {FIRST}")), DATA, 0),
             (
