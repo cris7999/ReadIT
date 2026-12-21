@@ -190,7 +190,7 @@ fn read_header(bytes: &[u8]) -> Result<Version> {
 mod tests {
     use super::*;
     use crate::object::PdfString;
-    use crate::test_pdf::{modern_pdf, offset_of, pdf, raw_xref_stream};
+    use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, raw_xref_stream};
 
     fn two_objects() -> Vec<u8> {
         pdf(&["<< /Type /Catalog >>", "(two)"])
@@ -463,12 +463,10 @@ mod tests {
     /// A file whose trailer has the extra entries `extra`, with object 2
     /// as a possible /Info dictionary.
     fn with_trailer(extra: &str) -> Document {
-        let bytes = pdf(&["<< /Type /Catalog >>", "<< /Title (Informe) >>"]);
-        let text = String::from_utf8(bytes).expect("ASCII test file");
-        open(
-            text.replace("/Root 1 0 R", &format!("/Root 1 0 R {extra}"))
-                .into_bytes(),
-        )
+        open(pdf_with_trailer(
+            &["<< /Type /Catalog >>", "<< /Title (Informe) >>"],
+            extra,
+        ))
     }
 
     #[test]

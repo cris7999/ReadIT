@@ -2,7 +2,12 @@
 
 /// A PDF whose object `i + 1` (generation 0) has the body `objects[i]`,
 /// with a classic xref table and `/Root 1 0 R`.
-pub(crate) fn pdf(objects: &[&str]) -> Vec<u8> {
+pub fn pdf(objects: &[&str]) -> Vec<u8> {
+    pdf_with_trailer(objects, "")
+}
+
+/// Like [`pdf`], with `extra` entries (such as `/Info 2 0 R`) in the trailer.
+pub fn pdf_with_trailer(objects: &[&str], extra: &str) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let numbered: Vec<(u32, &str)> = (1..).zip(objects.iter().copied()).collect();
     let offsets = write_objects(&mut out, &numbered);
@@ -12,13 +17,13 @@ pub(crate) fn pdf(objects: &[&str]) -> Vec<u8> {
     for (_, offset) in offsets {
         write_in_use_row(&mut out, offset);
     }
-    write_trailer(&mut out, &format!("/Size {size} /Root 1 0 R"), xref);
+    write_trailer(&mut out, &format!("/Size {size} /Root 1 0 R {extra}"), xref);
     out
 }
 
 /// Appends an incremental update that replaces or adds `objects`,
 /// linking back to the previous xref with `/Prev`.
-pub(crate) fn update(mut base: Vec<u8>, objects: &[(u32, &str)]) -> Vec<u8> {
+pub fn update(mut base: Vec<u8>, objects: &[(u32, &str)]) -> Vec<u8> {
     let prev = last_startxref(&base);
     let offsets = write_objects(&mut base, objects);
     let xref = base.len();
@@ -39,7 +44,7 @@ pub(crate) fn update(mut base: Vec<u8>, objects: &[(u32, &str)]) -> Vec<u8> {
 /// hold `packed` inside a Flate object stream (object `d+p+1`), and a
 /// cross-reference stream (object `d+p+2`) indexes them all, compressed
 /// with Flate and the PNG Up predictor, with `/Root 1 0 R`.
-pub(crate) fn modern_pdf(direct: &[&str], packed: &[&str]) -> Vec<u8> {
+pub fn modern_pdf(direct: &[&str], packed: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let numbered: Vec<(u32, &str)> = (1..).zip(direct.iter().copied()).collect();
     let mut rows = vec![[0, 0, 0, 0, 0, 0xFF, 0xFF]];
@@ -78,7 +83,7 @@ pub(crate) fn modern_pdf(direct: &[&str], packed: &[&str]) -> Vec<u8> {
 /// A file made of only an uncompressed cross-reference stream at offset 9,
 /// with the dictionary entries `entries` (besides `/Type` and `/Length`)
 /// and the rows `data`.
-pub(crate) fn raw_xref_stream(entries: &str, data: &[u8]) -> Vec<u8> {
+pub fn raw_xref_stream(entries: &str, data: &[u8]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     write_stream_object(&mut out, 1, &format!("/Type /XRef {entries}"), data);
     out.extend_from_slice(b"startxref\n9\n%%EOF\n");
@@ -121,7 +126,7 @@ fn write_stream_object(out: &mut Vec<u8>, number: u32, entries: &str, data: &[u8
 }
 
 /// Offset of the last occurrence of `needle` in `bytes`.
-pub(crate) fn offset_of(bytes: &[u8], needle: &[u8]) -> usize {
+pub fn offset_of(bytes: &[u8], needle: &[u8]) -> usize {
     bytes
         .windows(needle.len())
         .rposition(|w| w == needle)

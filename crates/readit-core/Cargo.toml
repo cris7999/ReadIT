@@ -10,5 +10,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exposes readit_core::test_pdf to other crates' tests.
+test-pdf = []
+
 [dependencies]
 miniz_oxide.workspace = true
