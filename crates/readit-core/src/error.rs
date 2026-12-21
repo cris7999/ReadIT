@@ -50,6 +50,8 @@ pub enum ErrorKind {
     InvalidDecodeParms,
     /// A PNG-predicted row starts with a type byte other than 0 to 4.
     InvalidPredictor,
+    /// An object stream is malformed or does not hold the object asked for.
+    InvalidObjectStream,
 }
 
 impl Error {

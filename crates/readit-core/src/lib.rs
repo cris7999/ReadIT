@@ -8,6 +8,7 @@ pub mod error;
 mod filter;
 mod lexer;
 pub mod object;
+mod object_stream;
 pub mod page;
 mod page_tree;
 pub mod parser;

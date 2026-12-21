@@ -3,6 +3,7 @@
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
 use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
+use crate::object_stream::packed_object;
 use crate::page::Page;
 use crate::page_tree::collect_pages;
 use crate::parser::parse_indirect;
@@ -57,15 +58,39 @@ impl Document {
     /// The indirect object `id`, or `None` if the file has no such object
     /// (missing, free, or another generation): the PDF rules read that as `null`.
     pub fn get(&self, id: ObjectId) -> Result<Option<IndirectValue>> {
-        let offset = match self.xref.get(id.number) {
-            Some(XrefEntry::InUse { offset, generation }) if generation == id.generation => offset,
-            _ => return Ok(None),
-        };
+        match self.xref.get(id.number) {
+            Some(XrefEntry::InUse { offset, generation }) if generation == id.generation => {
+                self.parse_at(id, offset).map(Some)
+            }
+            Some(XrefEntry::Compressed { stream, index }) if id.generation == 0 => {
+                self.packed(id.number, stream, index).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_at(&self, id: ObjectId, offset: usize) -> Result<IndirectValue> {
         let (found, value) = parse_indirect(&self.bytes, offset)?;
         if found != id {
             return Err(Error::new(offset, ErrorKind::ObjectIdMismatch));
         }
-        Ok(Some(value))
+        Ok(value)
+    }
+
+    /// Object `number`, packed as object `index` of object stream `stream`,
+    /// which must itself be an ordinary (not packed) stream object.
+    fn packed(&self, number: u32, stream: u32, index: u32) -> Result<IndirectValue> {
+        let invalid = || Error::new(0, ErrorKind::InvalidObjectStream);
+        let Some(XrefEntry::InUse { offset, generation }) = self.xref.get(stream) else {
+            return Err(invalid());
+        };
+        let IndirectValue::Stream(stream) =
+            self.parse_at(ObjectId::new(stream, generation), offset)?
+        else {
+            return Err(invalid());
+        };
+        let data = self.decode_stream(&stream)?;
+        packed_object(&stream.dict, &data, number, index).map(IndirectValue::Object)
     }
 
     /// `object` itself, or what its chain of references points to. A missing
@@ -144,7 +169,7 @@ fn read_header(bytes: &[u8]) -> Result<Version> {
 mod tests {
     use super::*;
     use crate::object::PdfString;
-    use crate::test_pdf::{offset_of, pdf};
+    use crate::test_pdf::{modern_pdf, offset_of, pdf, raw_xref_stream};
 
     fn two_objects() -> Vec<u8> {
         pdf(&["<< /Type /Catalog >>", "(two)"])
@@ -369,5 +394,48 @@ mod tests {
                 .expect_err("malformed");
             assert_eq!(error.kind, ErrorKind::InvalidDecodeParms, "{dict}");
         }
+    }
+
+    #[test]
+    fn get_reads_objects_packed_in_an_object_stream() {
+        let doc = open(modern_pdf(
+            &["<< /Type /Catalog >>"],
+            &["(a)", "<< /K 7 >>"],
+        ));
+        assert_eq!(
+            doc.get(ObjectId::new(2, 0)),
+            Ok(Some(IndirectValue::Object(string("a"))))
+        );
+        let Ok(Some(IndirectValue::Object(Object::Dictionary(dict)))) =
+            doc.get(ObjectId::new(3, 0))
+        else {
+            panic!("object 3 should be a dictionary");
+        };
+        assert_eq!(dict.get("K"), Some(&Object::Integer(7)));
+        assert_eq!(doc.get(ObjectId::new(2, 1)), Ok(None));
+    }
+
+    #[test]
+    fn pages_can_live_in_object_streams() {
+        let doc = open(modern_pdf(
+            &["<< /Type /Catalog /Pages 2 0 R >>"],
+            &[
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Rotate 90 >>",
+            ],
+        ));
+        let pages = doc.pages().expect("should have pages");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].id(), ObjectId::new(3, 0));
+    }
+
+    #[test]
+    fn a_compressed_entry_must_point_to_an_object_stream() {
+        // Object 1 is the xref stream itself; object 2 claims to be packed in it.
+        let rows = [0, 0, 0, 1, 9, 0, 2, 1, 0];
+        let error = open(raw_xref_stream("/W [1 1 1] /Size 3", &rows))
+            .get(ObjectId::new(2, 0))
+            .expect_err("object 1 is an xref stream, not an object stream");
+        assert_eq!(error.kind, ErrorKind::InvalidObjectStream);
     }
 }
