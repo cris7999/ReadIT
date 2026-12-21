@@ -135,4 +135,30 @@ mod tests {
         dict.insert(Name::new("Type"), Object::String(PdfString::new("XRef")));
         assert!(!dict.has_type("XRef"));
     }
+
+    #[test]
+    fn strings_give_their_bytes_and_their_text() {
+        let string = PdfString::new(b"caf\xE9".to_vec());
+        assert_eq!(string.as_bytes(), b"caf\xE9");
+        assert_eq!(string.to_text(), "caf\u{e9}");
+    }
+
+    #[test]
+    fn a_dictionary_lists_its_entries() {
+        let mut dict = Dictionary::new();
+        assert!(dict.is_empty());
+        dict.insert(Name::new("A"), Object::Integer(1));
+        dict.insert(Name::new("B"), Object::Null);
+        assert!(!dict.is_empty());
+        assert_eq!(dict.len(), 2);
+        let mut entries: Vec<_> = dict.iter().collect();
+        entries.sort_by_key(|(name, _)| name.as_bytes().to_vec());
+        assert_eq!(
+            entries,
+            [
+                (&Name::new("A"), &Object::Integer(1)),
+                (&Name::new("B"), &Object::Null)
+            ]
+        );
+    }
 }

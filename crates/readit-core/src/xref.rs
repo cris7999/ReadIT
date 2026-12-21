@@ -544,8 +544,9 @@ mod tests {
 
     #[test]
     fn malformed_xref_streams_are_rejected() {
-        let cases: [(&str, &[u8]); 11] = [
+        let cases: [(&str, &[u8]); 12] = [
             ("/Size 1", &[1, 9, 0]),
+            ("/W [1 1 1] /Size 1 /Type /ObjStm", &[1, 9, 0]),
             ("/W [1 1] /Size 1", &[1, 9, 0]),
             ("/W [1 9 1] /Size 1", &[0; 11]),
             ("/W [1 -1 1] /Size 1", &[1, 9, 0]),

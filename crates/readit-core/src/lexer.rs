@@ -245,7 +245,7 @@ impl<'a> Lexer<'a> {
         }
         Ok(digits
             .chunks(2)
-            .map(|pair| pair[0] << 4 | pair[1])
+            .map(|pair| pair[0] * 16 + pair[1])
             .collect())
     }
 
@@ -264,6 +264,50 @@ impl<'a> Lexer<'a> {
         let hi = hex_value(self.peek()?)?;
         let lo = hex_value(self.peek_at(1)?)?;
         self.pos += 2;
-        Some(hi << 4 | lo)
+        Some(hi * 16 + lo)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first `limit` tokens of `input`; `limit` stops a lexer that
+    /// never advances from looping forever.
+    fn tokens(input: &[u8], limit: usize) -> Vec<Token<'_>> {
+        let mut lexer = Lexer::new(input, 0);
+        std::iter::from_fn(|| lexer.next_token().ok().flatten())
+            .take(limit)
+            .collect()
+    }
+
+    #[test]
+    fn a_stray_delimiter_is_one_token_and_lexing_goes_on() {
+        assert_eq!(
+            tokens(b"1 ){ 2", 5),
+            [
+                Token::Integer(1),
+                Token::Keyword(b")"),
+                Token::Keyword(b"{"),
+                Token::Integer(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn lexing_goes_on_after_a_hex_string() {
+        assert_eq!(
+            tokens(b"<41 4> 1", 3),
+            [Token::String(b"A@".to_vec()), Token::Integer(1)]
+        );
+    }
+
+    #[test]
+    fn hex_digits_in_strings_and_names_make_one_byte_each_pair() {
+        assert_eq!(tokens(b"<7fA5>", 2), [Token::String(vec![0x7F, 0xA5])]);
+        assert_eq!(
+            tokens(b"/A#7fB", 2),
+            [Token::Name(Name::new(b"A\x7FB".to_vec()))]
+        );
     }
 }

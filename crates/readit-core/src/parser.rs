@@ -97,7 +97,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn object(&mut self) -> Result<Object> {
         let (start, token) = self.expect_token()?;
-        self.object_from(start, token, 0)
+        self.object_from(start, token, MAX_DEPTH)
     }
 
     /// The next token and the offset where it starts; end of input is an error.
@@ -110,22 +110,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn object_from(&mut self, start: usize, token: Token<'a>, depth: usize) -> Result<Object> {
-        if depth > MAX_DEPTH {
-            return Err(Error::new(start, ErrorKind::TooDeeplyNested));
-        }
-        self.object_of(start, token, depth)
-    }
-
-    /// The object `token` starts, at a depth already checked.
-    fn object_of(&mut self, start: usize, token: Token<'a>, depth: usize) -> Result<Object> {
+    /// The object `token` starts. `levels` is how many more arrays and
+    /// dictionaries may open inside the ones already open.
+    fn object_from(&mut self, start: usize, token: Token<'a>, levels: usize) -> Result<Object> {
+        let inner = || {
+            levels
+                .checked_sub(1)
+                .ok_or_else(|| Error::new(start, ErrorKind::TooDeeplyNested))
+        };
         match token {
             Token::Integer(n) => Ok(self.integer_or_reference(n)),
             Token::Real(r) => Ok(Object::Real(r)),
             Token::String(s) => Ok(Object::String(PdfString::new(s))),
             Token::Name(n) => Ok(Object::Name(n)),
-            Token::ArrayStart => self.array(depth + 1),
-            Token::DictStart => self.dictionary(depth + 1).map(Object::Dictionary),
+            Token::ArrayStart => self.array(inner()?),
+            Token::DictStart => self.dictionary(inner()?).map(Object::Dictionary),
             Token::Keyword(word) => keyword(start, word),
             Token::ArrayEnd | Token::DictEnd => Err(Error::new(start, ErrorKind::UnexpectedToken)),
         }
@@ -151,18 +150,18 @@ impl<'a> Parser<'a> {
         Some(Object::Reference(id))
     }
 
-    fn array(&mut self, depth: usize) -> Result<Object> {
+    fn array(&mut self, levels: usize) -> Result<Object> {
         let mut items = Vec::new();
         loop {
             let (start, token) = self.expect_token()?;
             if token == Token::ArrayEnd {
                 return Ok(Object::Array(items));
             }
-            items.push(self.object_from(start, token, depth)?);
+            items.push(self.object_from(start, token, levels)?);
         }
     }
 
-    fn dictionary(&mut self, depth: usize) -> Result<Dictionary> {
+    fn dictionary(&mut self, levels: usize) -> Result<Dictionary> {
         let mut dict = Dictionary::new();
         loop {
             let (start, token) = self.expect_token()?;
@@ -172,7 +171,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(Error::new(start, ErrorKind::DictionaryKeyNotName)),
             };
             let (start, token) = self.expect_token()?;
-            dict.insert(key, self.object_from(start, token, depth)?);
+            dict.insert(key, self.object_from(start, token, levels)?);
         }
     }
 }
@@ -371,6 +370,21 @@ mod tests {
     }
 
     #[test]
+    fn a_trustworthy_length_wins_over_endstream_inside_the_data() {
+        assert_eq!(
+            stream_data(b"1 0 obj <</Length 12>> stream\nendstreamXYZ\nendstream"),
+            b"endstreamXYZ"
+        );
+    }
+
+    #[test]
+    fn empty_data_without_length_stays_empty() {
+        assert_eq!(stream_data(b"1 0 obj <<>> stream\nendstream"), b"");
+        assert_eq!(stream_data(b"1 0 obj <<>> stream\rendstream"), b"");
+        assert_eq!(stream_data(b"1 0 obj <<>> stream\r\n\nendstream"), b"");
+    }
+
+    #[test]
     fn stream_without_usable_length_is_delimited_by_endstream() {
         assert_eq!(
             stream_data(b"1 0 obj <</Length 8 0 R>> stream\nabc\nendstream endobj"),
@@ -387,10 +401,28 @@ mod tests {
         let kind = |input: &[u8]| parse_indirect(input, 0).expect_err("should fail").kind;
         assert_eq!(kind(b"12 0 (x)"), ErrorKind::UnexpectedToken);
         assert_eq!(kind(b"obj"), ErrorKind::UnexpectedToken);
+        assert_eq!(kind(b"1 0 xyz 5 endobj"), ErrorKind::UnexpectedToken);
         assert_eq!(
             kind(b"1 0 obj <</Length 3>> stream\nabc"),
             ErrorKind::UnterminatedStream
         );
+    }
+
+    #[test]
+    fn containers_nest_up_to_max_depth() {
+        let nested = |open: &[u8], close: &[u8], levels: usize| {
+            let mut input = open.repeat(levels);
+            input.extend_from_slice(b"null");
+            input.extend(close.repeat(levels));
+            parse_object(&input).map_err(|error| error.kind)
+        };
+        for (open, close) in [(&b"["[..], &b"]"[..]), (b"<</A ", b">>")] {
+            assert!(nested(open, close, MAX_DEPTH).is_ok());
+            assert_eq!(
+                nested(open, close, MAX_DEPTH + 1),
+                Err(ErrorKind::TooDeeplyNested)
+            );
+        }
     }
 
     #[test]
