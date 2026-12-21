@@ -27,10 +27,14 @@ rustup component add llvm-tools-preview
 cargo install --locked cargo-mutants cargo-llvm-cov
 ```
 
-> **Importante (WSL + app de Claude):** ejecuta `cargo-mutants` siempre con
-> `--output` fuera del repo. Mientras escribe `mutants.out/` dentro de
-> `~/ReadIT`, la app pierde el acceso a `\\wsl.localhost\...` (error `EISDIR`)
-> hasta que termina. Pasó tres veces seguidas el 2026-12-21.
+> **Importante (WSL + app de Claude):** con la carpeta abierta como
+> `\\wsl.localhost\ubuntu\home\cris\ReadIT`, la app pierde el acceso (error
+> `EISDIR`) durante cualquier comando largo o bloqueante (`cargo-mutants`,
+> `gh run watch`...), no por `cargo-mutants` en sí. Ubuntu no se reinicia y el
+> acceso vuelve al cabo de unos minutos. Para esos comandos, usa Claude Code
+> nativo dentro de WSL o lánzalos tú en una terminal. Aun así, ejecuta
+> `cargo-mutants` con `--output /tmp/readit-mutants` para no llenar el repo
+> con `mutants.out/`.
 
 Fórmula CRAP de una función con complejidad ciclomática `c` y cobertura `p`
 (entre 0 y 1): `CRAP = c² · (1 − p)³ + c`.
