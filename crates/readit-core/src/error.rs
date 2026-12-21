@@ -52,6 +52,8 @@ pub enum ErrorKind {
     InvalidPredictor,
     /// An object stream is malformed or does not hold the object asked for.
     InvalidObjectStream,
+    /// `/Info` of the trailer is not a dictionary.
+    InvalidInfo,
 }
 
 impl Error {

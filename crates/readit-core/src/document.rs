@@ -125,6 +125,27 @@ impl Document {
         }
     }
 
+    /// The document information dictionary (`/Info`: title, author...);
+    /// empty when the file has none.
+    pub fn info(&self) -> Result<Dictionary> {
+        match self
+            .trailer()
+            .get("Info")
+            .map(|info| self.resolve(info))
+            .transpose()?
+        {
+            None | Some(Object::Null) => Ok(Dictionary::new()),
+            Some(Object::Dictionary(info)) => Ok(info),
+            Some(_) => Err(Error::new(0, ErrorKind::InvalidInfo)),
+        }
+    }
+
+    /// Whether the file is encrypted (`/Encrypt`). ReadIT cannot decrypt
+    /// yet, so its strings and streams are unreadable.
+    pub fn is_encrypted(&self) -> bool {
+        self.trailer().get("Encrypt").is_some()
+    }
+
     /// Every page, in order, with inherited attributes applied.
     pub fn pages(&self) -> Result<Vec<Page>> {
         collect_pages(self)
@@ -437,5 +458,43 @@ mod tests {
             .get(ObjectId::new(2, 0))
             .expect_err("object 1 is an xref stream, not an object stream");
         assert_eq!(error.kind, ErrorKind::InvalidObjectStream);
+    }
+
+    /// A file whose trailer has the extra entries `extra`, with object 2
+    /// as a possible /Info dictionary.
+    fn with_trailer(extra: &str) -> Document {
+        let bytes = pdf(&["<< /Type /Catalog >>", "<< /Title (Informe) >>"]);
+        let text = String::from_utf8(bytes).expect("ASCII test file");
+        open(
+            text.replace("/Root 1 0 R", &format!("/Root 1 0 R {extra}"))
+                .into_bytes(),
+        )
+    }
+
+    #[test]
+    fn info_is_the_dictionary_info_points_to_or_empty() {
+        let info = with_trailer("/Info 2 0 R").info().expect("valid info");
+        assert_eq!(info.get("Title"), Some(&string("Informe")));
+        assert!(with_trailer("").info().expect("no info").is_empty());
+        assert!(
+            with_trailer("/Info 9 0 R")
+                .info()
+                .expect("dangling")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn info_that_is_not_a_dictionary_is_rejected() {
+        let error = with_trailer("/Info 5")
+            .info()
+            .expect_err("not a dictionary");
+        assert_eq!(error.kind, ErrorKind::InvalidInfo);
+    }
+
+    #[test]
+    fn encryption_is_reported_from_the_trailer() {
+        assert!(with_trailer("/Encrypt 2 0 R").is_encrypted());
+        assert!(!with_trailer("").is_encrypted());
     }
 }
