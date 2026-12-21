@@ -16,6 +16,8 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Trailer** | Diccionario al final del archivo que apunta a la raíz del documento (`/Root`) y a la `xref`. |
 | **`startxref`** | Palabra clave cerca del final que da el byte donde empieza la última `xref`. Un lector empieza a leer por aquí. |
 | **Incremental update** | Cambios añadidos al final del archivo con su propia `xref` y trailer, que enlazan con la anterior mediante `/Prev`. |
+| **Cross-reference stream** | Desde PDF 1.5, la `xref` guardada como stream comprimido (`/Type /XRef`): filas binarias de anchos `/W`, numeradas según `/Index`. Su diccionario hace también de trailer. |
+| **Hybrid file** | Archivo con tabla `xref` clásica y, en `/XRefStm`, una cross-reference stream con los objetos que la tabla clásica marca como libres. |
 
 ## Objetos
 
@@ -23,6 +25,7 @@ Referencia: ISO 32000-2 (PDF 2.0).
 |---|---|
 | **Object** | Valor PDF. Hay ocho tipos básicos: null, boolean, number (integer o real), string, name, array, dictionary y stream. |
 | **Name** | Identificador que empieza por `/`, como `/Type`. Se usa como clave de diccionario. |
+| **Text string** | String pensado para personas (metadatos, marcadores): UTF-16BE o UTF-8 si empieza por su BOM; si no, *PDFDocEncoding*, un Latin-1 con caracteres propios. |
 | **Dictionary** | Mapa de *names* a objetos, escrito `<< ... >>`. |
 | **Stream** | Diccionario seguido de una secuencia de bytes (`stream ... endstream`), normalmente comprimida. |
 | **Indirect object** | Objeto con identidad propia, `12 0 obj ... endobj`, que se puede referenciar desde otros. |
@@ -37,6 +40,7 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Filter** | Codificación aplicada a los datos de un stream, indicada en `/Filter`. |
 | **FlateDecode** | Filtro de compresión zlib/deflate. Es el más habitual. |
 | **DecodeParms** | Parámetros de un filtro, como los *predictors* de PNG. |
+| **Predictor** | Transformación de las filas antes de comprimir (`/Predictor` 10–15: filtros PNG None, Sub, Up, Average y Paeth), que el lector deshace después de descomprimir. |
 
 ## Documento y páginas
 

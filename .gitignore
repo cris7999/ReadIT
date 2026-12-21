@@ -1,2 +1,4 @@
 /target
 /mutants.out*
+# crapper and dryer reports (docs/QUALITY.md)
+/.metrics/

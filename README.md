@@ -3,7 +3,8 @@
 Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
-> Estado: **M0 — preparación**. Todavía no abre PDFs.
+> Estado: **M1 — hecho**. Lee la estructura de un PDF (`readit info`); todavía
+> no dibuja páginas (eso llega en M2).
 
 ## Arquitectura
 
@@ -38,6 +39,28 @@ Requisitos: Rust estable (`rustup`).
 cargo build --workspace
 bash scripts/check.sh   # formato, clippy y tests: lo mismo que ejecuta la CI
 ```
+
+## Uso
+
+```sh
+cargo run --release -p readit-cli -- info documento.pdf
+```
+
+```
+PDF version:    1.5
+Encrypted:      no
+Pages:          19
+Page size:      609.71 x 789.04 pt (215.1 x 278.4 mm)
+Page rotation:  0
+Creator:        LaTeX with hyperref
+Producer:       pdfTeX-1.40.25
+CreationDate:   2024-04-01 11:58:12 UTC
+```
+
+Lee tablas `xref` clásicas, *cross-reference streams* y *object streams*
+(PDF 1.5+), archivos con actualizaciones incrementales e híbridos
+(`/XRefStm`), y el filtro FlateDecode con predictores PNG. Todavía no
+descifra PDFs cifrados: lo indica y no muestra sus metadatos.
 
 ## Documentación
 
