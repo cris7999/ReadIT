@@ -42,6 +42,7 @@ bash scripts/check.sh   # formato, clippy y tests: lo mismo que ejecuta la CI
 ## Documentación
 
 - [Glosario del dominio](docs/GLOSSARY.md)
+- [Calidad: puerta de la CI y herramientas](docs/QUALITY.md)
 
 ## Licencia
 
