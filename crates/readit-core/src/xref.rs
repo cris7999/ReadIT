@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
 use crate::lexer::{Lexer, Token};
-use crate::object::{Dictionary, IndirectValue, Object};
+use crate::object::{Dictionary, IndirectValue, Object, Stream};
 use crate::parser::{Parser, parse_indirect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,35 +42,59 @@ impl Xref {
 
 /// Reads `startxref` and follows the chain of xref sections through `/Prev`.
 pub(crate) fn load_xref(bytes: &[u8]) -> Result<Xref> {
-    let mut offset = start_xref(bytes)?;
-    let mut visited = HashSet::new();
-    let mut entries = HashMap::new();
-    let mut newest_trailer = None;
-    let mut visit = |offset: usize| match visited.insert(offset) {
-        true => Ok(offset),
-        false => Err(Error::new(offset, ErrorKind::XrefLoop)),
+    let mut chain = Chain {
+        bytes,
+        visited: HashSet::new(),
+        entries: HashMap::new(),
     };
-    loop {
-        let section = read_section(bytes, visit(offset)?)?;
+    let mut next = Some(start_xref(bytes)?);
+    let mut newest_trailer = None;
+    while let Some(offset) = next {
+        let trailer = chain.load(offset)?;
+        next = offset_entry(&trailer, "Prev", offset)?;
+        newest_trailer.get_or_insert(trailer);
+    }
+    Ok(Xref {
+        entries: chain.entries,
+        trailer: newest_trailer.unwrap_or_default(),
+    })
+}
+
+/// The xref sections read so far, newest first, and where they were.
+struct Chain<'a> {
+    bytes: &'a [u8],
+    visited: HashSet<usize>,
+    entries: HashMap<u32, XrefEntry>,
+}
+
+impl Chain<'_> {
+    /// Adds the section at `offset` under the newer ones; returns its trailer.
+    fn load(&mut self, offset: usize) -> Result<Dictionary> {
+        let section = self.read(offset)?;
         // A hybrid file's classic table calls the objects of its object
         // streams free; the stream /XRefStm points to has their real entries.
         if let Some(hidden) = offset_entry(&section.trailer, "XRefStm", offset)? {
-            for (number, entry) in read_section(bytes, visit(hidden)?)?.entries {
-                entries.entry(number).or_insert(entry);
-            }
+            let hidden = self.read(hidden)?;
+            self.merge(hidden.entries);
         }
-        for (number, entry) in section.entries {
-            entries.entry(number).or_insert(entry);
+        self.merge(section.entries);
+        Ok(section.trailer)
+    }
+
+    /// The section at `offset`, unless the chain has been there before.
+    fn read(&mut self, offset: usize) -> Result<Section> {
+        if !self.visited.insert(offset) {
+            return Err(Error::new(offset, ErrorKind::XrefLoop));
         }
-        let prev = offset_entry(&section.trailer, "Prev", offset)?;
-        newest_trailer.get_or_insert(section.trailer);
-        match prev {
-            Some(prev) => offset = prev,
-            None => break,
+        read_section(self.bytes, offset)
+    }
+
+    /// Adds `entries` for the objects no newer section has described.
+    fn merge(&mut self, entries: Vec<(u32, XrefEntry)>) {
+        for (number, entry) in entries {
+            self.entries.entry(number).or_insert(entry);
         }
     }
-    let trailer = newest_trailer.unwrap_or_default();
-    Ok(Xref { entries, trailer })
 }
 
 /// The offset written after the last `startxref` keyword of the file.
@@ -106,23 +130,33 @@ fn read_section(bytes: &[u8], offset: usize) -> Result<Section> {
 
 /// The rows of a classic table, from just after its `xref` keyword.
 fn read_table(bytes: &[u8], mut lexer: Lexer<'_>) -> Result<Section> {
+    let entries = table_rows(&mut lexer)?;
+    let trailer = trailer_dictionary(bytes, lexer.pos())?;
+    Ok(Section { entries, trailer })
+}
+
+/// The subsections of a classic table, up to its `trailer` keyword.
+fn table_rows(lexer: &mut Lexer<'_>) -> Result<Vec<(u32, XrefEntry)>> {
     let mut entries = Vec::new();
     loop {
         let start = lexer.pos();
         match lexer.next_token() {
-            Ok(Some(Token::Keyword(b"trailer"))) => break,
+            Ok(Some(Token::Keyword(b"trailer"))) => return Ok(entries),
             Ok(Some(Token::Integer(first))) => {
-                let count = expect_integer(&mut lexer)?;
-                read_subsection(&mut lexer, first, count, &mut entries)?;
+                let count = expect_integer(lexer)?;
+                read_subsection(lexer, first, count, &mut entries)?;
             }
             _ => return Err(Error::new(start, ErrorKind::InvalidXref)),
         }
     }
-    let trailer = match Parser::new(bytes, lexer.pos()).object()? {
-        Object::Dictionary(dict) => dict,
-        _ => return Err(Error::new(lexer.pos(), ErrorKind::InvalidXref)),
-    };
-    Ok(Section { entries, trailer })
+}
+
+/// The dictionary after `trailer`, at `pos`.
+fn trailer_dictionary(bytes: &[u8], pos: usize) -> Result<Dictionary> {
+    match Parser::new(bytes, pos).object()? {
+        Object::Dictionary(dict) => Ok(dict),
+        _ => Err(Error::new(pos, ErrorKind::InvalidXref)),
+    }
 }
 
 /// Widest field a cross-reference stream row may have: 8 bytes, a `u64`.
@@ -132,37 +166,48 @@ const MAX_FIELD_WIDTH: usize = 8;
 /// `/W` and `/Index`, its dictionary doubling as the trailer.
 fn read_xref_stream(bytes: &[u8], offset: usize) -> Result<Section> {
     let invalid = || Error::new(offset, ErrorKind::InvalidXref);
-    let stream = match parse_indirect(bytes, offset) {
-        Ok((_, IndirectValue::Stream(stream))) => stream,
-        _ => return Err(invalid()),
-    };
-    let is_xref = stream.dict.has_type("XRef");
-    let widths = field_widths(&stream.dict)
-        .filter(|_| is_xref)
-        .ok_or_else(invalid)?;
+    let stream = xref_stream_at(bytes, offset).ok_or_else(invalid)?;
+    let widths = field_widths(&stream.dict).ok_or_else(invalid)?;
     let subsections = subsections(&stream.dict).ok_or_else(invalid)?;
     let data = filter::decode_stream(&stream, &|entry| Ok(entry.clone()))?;
-    let row_len: usize = widths.iter().sum();
-    let total = subsections
-        .iter()
-        .try_fold(0usize, |total, (_, count)| total.checked_add(*count))
-        .filter(|total| {
-            total
-                .checked_mul(row_len)
-                .is_some_and(|len| len <= data.len())
-        })
-        .ok_or_else(invalid)?;
-    let mut rows = data.chunks_exact(row_len);
-    let mut entries = Vec::with_capacity(total);
-    for (first, count) in subsections {
-        for (number, row) in (first..).zip(rows.by_ref().take(count)) {
-            entries.push((number, stream_entry(row, widths).ok_or_else(invalid)?));
-        }
-    }
+    let entries = stream_rows(&data, &subsections, widths).ok_or_else(invalid)?;
     Ok(Section {
         entries,
         trailer: stream.dict,
     })
+}
+
+/// The indirect object at `offset`, if it is a stream with `/Type /XRef`.
+fn xref_stream_at(bytes: &[u8], offset: usize) -> Option<Stream> {
+    match parse_indirect(bytes, offset) {
+        Ok((_, IndirectValue::Stream(stream))) if stream.dict.has_type("XRef") => Some(stream),
+        _ => None,
+    }
+}
+
+/// The entries of the decoded rows `data`. The rows `subsections` need are
+/// counted before anything is allocated, so a hostile `/Index` cannot ask
+/// for more than the data holds.
+fn stream_rows(
+    data: &[u8],
+    subsections: &[(u32, usize)],
+    widths: [usize; 3],
+) -> Option<Vec<(u32, XrefEntry)>> {
+    let row_len: usize = widths.iter().sum();
+    let total = subsections
+        .iter()
+        .try_fold(0usize, |total, (_, count)| total.checked_add(*count))?;
+    total
+        .checked_mul(row_len)
+        .filter(|len| *len <= data.len())?;
+    let mut rows = data.chunks_exact(row_len);
+    let mut entries = Vec::with_capacity(total);
+    for &(first, count) in subsections {
+        for (number, row) in (first..).zip(rows.by_ref().take(count)) {
+            entries.push((number, stream_entry(row, widths)?));
+        }
+    }
+    Some(entries)
 }
 
 /// `/W`: the byte widths of the three fields of a row, not all zero.
@@ -183,29 +228,34 @@ fn field_widths(dict: &Dictionary) -> Option<[usize; 3]> {
 
 /// `/Index` as (first object, count) pairs, or `[0 /Size]` without it.
 fn subsections(dict: &Dictionary) -> Option<Vec<(u32, usize)>> {
-    let numbers: Vec<i64> = match (dict.get("Index"), dict.get("Size")) {
+    let numbers = index_numbers(dict)?;
+    if numbers.len() % 2 != 0 {
+        return None;
+    }
+    numbers.chunks_exact(2).map(subsection).collect()
+}
+
+/// The integers of `/Index`, or `0 /Size` when it is missing.
+fn index_numbers(dict: &Dictionary) -> Option<Vec<i64>> {
+    match (dict.get("Index"), dict.get("Size")) {
         (Some(Object::Array(items)), _) => items
             .iter()
             .map(|item| match item {
                 Object::Integer(n) => Some(*n),
                 _ => None,
             })
-            .collect::<Option<_>>()?,
-        (None, Some(Object::Integer(size))) => vec![0, *size],
-        _ => return None,
-    };
-    if numbers.len() % 2 != 0 {
-        return None;
+            .collect(),
+        (None, Some(Object::Integer(size))) => Some(vec![0, *size]),
+        _ => None,
     }
-    numbers
-        .chunks_exact(2)
-        .map(|pair| {
-            let first = u32::try_from(pair[0]).ok()?;
-            let count = u32::try_from(pair[1]).ok()?;
-            first.checked_add(count)?;
-            Some((first, usize::try_from(count).ok()?))
-        })
-        .collect()
+}
+
+/// One `first count` pair, whose objects must all have `u32` numbers.
+fn subsection(pair: &[i64]) -> Option<(u32, usize)> {
+    let first = u32::try_from(pair[0]).ok()?;
+    let count = u32::try_from(pair[1]).ok()?;
+    first.checked_add(count)?;
+    Some((first, usize::try_from(count).ok()?))
 }
 
 /// One row: type (1 when `/W` gives it no bytes), then two fields.
@@ -244,21 +294,26 @@ fn read_subsection(
 ) -> Result<()> {
     for i in 0..count {
         let start = lexer.pos();
-        let invalid = || Error::new(start, ErrorKind::InvalidXref);
         let number = first
             .checked_add(i)
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(invalid)?;
-        let offset = usize::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
-        let generation = u16::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
-        let entry = match lexer.next_token() {
-            Ok(Some(Token::Keyword(b"n"))) => XrefEntry::InUse { offset, generation },
-            Ok(Some(Token::Keyword(b"f"))) => XrefEntry::Free,
-            _ => return Err(invalid()),
-        };
-        entries.push((number, entry));
+            .ok_or_else(|| Error::new(start, ErrorKind::InvalidXref))?;
+        entries.push((number, table_row(lexer)?));
     }
     Ok(())
+}
+
+/// One row of a classic table: `offset generation n` or `... f`.
+fn table_row(lexer: &mut Lexer<'_>) -> Result<XrefEntry> {
+    let start = lexer.pos();
+    let invalid = || Error::new(start, ErrorKind::InvalidXref);
+    let offset = usize::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
+    let generation = u16::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
+    match lexer.next_token() {
+        Ok(Some(Token::Keyword(b"n"))) => Ok(XrefEntry::InUse { offset, generation }),
+        Ok(Some(Token::Keyword(b"f"))) => Ok(XrefEntry::Free),
+        _ => Err(invalid()),
+    }
 }
 
 fn expect_integer(lexer: &mut Lexer<'_>) -> Result<i64> {

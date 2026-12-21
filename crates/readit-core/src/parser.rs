@@ -114,13 +114,18 @@ impl<'a> Parser<'a> {
         if depth > MAX_DEPTH {
             return Err(Error::new(start, ErrorKind::TooDeeplyNested));
         }
+        self.object_of(start, token, depth)
+    }
+
+    /// The object `token` starts, at a depth already checked.
+    fn object_of(&mut self, start: usize, token: Token<'a>, depth: usize) -> Result<Object> {
         match token {
             Token::Integer(n) => Ok(self.integer_or_reference(n)),
             Token::Real(r) => Ok(Object::Real(r)),
             Token::String(s) => Ok(Object::String(PdfString::new(s))),
             Token::Name(n) => Ok(Object::Name(n)),
             Token::ArrayStart => self.array(depth + 1),
-            Token::DictStart => Ok(Object::Dictionary(self.dictionary(depth + 1)?)),
+            Token::DictStart => self.dictionary(depth + 1).map(Object::Dictionary),
             Token::Keyword(word) => keyword(start, word),
             Token::ArrayEnd | Token::DictEnd => Err(Error::new(start, ErrorKind::UnexpectedToken)),
         }
@@ -261,6 +266,9 @@ mod tests {
         assert_eq!(ok(br"(\053\0)"), string(b"+\0"));
         assert_eq!(ok(b"(ab\\\ncd)"), string(b"abcd"));
         assert_eq!(ok(b"(a\r\nb)"), string(b"a\nb"));
+        assert_eq!(ok(br"(\r\t\b\f\q)"), string(b"\r\t\x08\x0Cq"));
+        assert_eq!(ok(b"(ab\\\r\ncd)"), string(b"abcd"));
+        assert_eq!(ok(b"(ab\\\rcd)"), string(b"abcd"));
     }
 
     #[test]

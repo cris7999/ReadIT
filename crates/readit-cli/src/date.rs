@@ -43,21 +43,24 @@ fn time_zone(text: &str) -> Option<String> {
         Some(sign @ ('+' | '-')) => sign,
         Some(_) => return None,
     };
-    let two_digits = |part: &str, max: u32| {
-        (part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse::<u32>().ok())
-            .flatten()
-            .filter(|v| *v <= max)
-    };
     let hours = two_digits(text.get(1..3)?, 23)?;
-    let minutes = match &text[3..] {
-        "" | "'" => 0,
-        rest => {
-            let rest = rest.strip_prefix('\'')?;
-            two_digits(rest.strip_suffix('\'').unwrap_or(rest), 59)?
-        }
-    };
+    let minutes = zone_minutes(&text[3..])?;
     Some(format!(" {sign}{hours:02}:{minutes:02}"))
+}
+
+/// What follows the hours of a time zone: nothing, `'`, `'mm` or `'mm'`.
+fn zone_minutes(rest: &str) -> Option<u32> {
+    if rest.is_empty() || rest == "'" {
+        return Some(0);
+    }
+    let rest = rest.strip_prefix('\'')?;
+    two_digits(rest.strip_suffix('\'').unwrap_or(rest), 59)
+}
+
+/// `part` if it is exactly two digits making at most `max`.
+fn two_digits(part: &str, max: u32) -> Option<u32> {
+    let digits = part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+    part.parse().ok().filter(|v| digits && *v <= max)
 }
 
 #[cfg(test)]

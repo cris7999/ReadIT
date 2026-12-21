@@ -33,6 +33,18 @@ fn is_regular(b: u8) -> bool {
     !is_whitespace(b) && !is_delimiter(b)
 }
 
+/// The byte `\n`, `\r`, `\t`, `\b` or `\f` stand for, from their letter.
+fn named_escape(letter: u8) -> Option<u8> {
+    match letter {
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b't' => Some(b'\t'),
+        b'b' => Some(0x08),
+        b'f' => Some(0x0C),
+        _ => None,
+    }
+}
+
 fn hex_value(b: u8) -> Option<u8> {
     char::from(b)
         .to_digit(16)
@@ -113,20 +125,24 @@ impl<'a> Lexer<'a> {
     /// The next token, or `None` at the end of the input.
     pub(crate) fn next_token(&mut self) -> Result<Option<Token<'a>>> {
         self.skip_whitespace_and_comments();
-        let Some(b) = self.peek() else {
-            return Ok(None);
-        };
-        let token = match (b, self.peek_at(1)) {
-            (b'(', _) => Token::String(self.literal_string()?),
-            (b'<', Some(b'<')) => self.punct(2, Token::DictStart),
-            (b'<', _) => Token::String(self.hex_string()?),
-            (b'>', Some(b'>')) => self.punct(2, Token::DictEnd),
-            (b'[', _) => self.punct(1, Token::ArrayStart),
-            (b']', _) => self.punct(1, Token::ArrayEnd),
-            (b'/', _) => Token::Name(self.name()),
-            _ => self.regular_token(),
-        };
-        Ok(Some(token))
+        match self.peek() {
+            Some(b) => self.token_at(b).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The token that starts with `b`, the byte at the current position.
+    fn token_at(&mut self, b: u8) -> Result<Token<'a>> {
+        match (b, self.peek_at(1)) {
+            (b'(', _) => self.literal_string().map(Token::String),
+            (b'<', Some(b'<')) => Ok(self.punct(2, Token::DictStart)),
+            (b'<', _) => self.hex_string().map(Token::String),
+            (b'>', Some(b'>')) => Ok(self.punct(2, Token::DictEnd)),
+            (b'[', _) => Ok(self.punct(1, Token::ArrayStart)),
+            (b']', _) => Ok(self.punct(1, Token::ArrayEnd)),
+            (b'/', _) => Ok(Token::Name(self.name())),
+            _ => Ok(self.regular_token()),
+        }
     }
 
     fn punct(&mut self, len: usize, token: Token<'a>) -> Token<'a> {
@@ -181,18 +197,13 @@ impl<'a> Lexer<'a> {
         let Some(b) = self.peek() else { return };
         self.pos += 1;
         match b {
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
-            b't' => out.push(b'\t'),
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0C),
             b'0'..=b'7' => out.push(self.octal(b)),
             b'\r' => {
                 // Backslash + end of line continues the string on the next line.
                 self.eat(b'\n');
             }
             b'\n' => {}
-            other => out.push(other),
+            other => out.push(named_escape(other).unwrap_or(other)),
         }
     }
 

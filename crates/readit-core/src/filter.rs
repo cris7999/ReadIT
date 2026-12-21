@@ -59,35 +59,11 @@ impl Predictor {
     pub(crate) fn from_parms(parms: PredictorParms) -> Result<Self> {
         let invalid = || Error::new(0, ErrorKind::InvalidDecodeParms);
         match parms.predictor {
-            1 => return Ok(Predictor::None),
-            2 => return Err(Error::new(0, ErrorKind::UnsupportedFilter)),
-            10..=15 => {}
-            _ => return Err(invalid()),
+            1 => Ok(Predictor::None),
+            2 => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
+            10..=15 => png_layout(parms).ok_or_else(invalid),
+            _ => Err(invalid()),
         }
-        let colors = u64::try_from(parms.colors)
-            .ok()
-            .filter(|c| (1..=MAX_COLORS).contains(c))
-            .ok_or_else(invalid)?;
-        let bits = u64::try_from(parms.bits_per_component)
-            .ok()
-            .filter(|b| [1, 2, 4, 8, 16].contains(b))
-            .ok_or_else(invalid)?;
-        let columns = u64::try_from(parms.columns)
-            .ok()
-            .filter(|c| *c >= 1)
-            .ok_or_else(invalid)?;
-        let row_bytes = columns
-            .checked_mul(colors * bits)
-            .map(|row_bits| row_bits.div_ceil(8))
-            .and_then(|row_bytes| usize::try_from(row_bytes).ok())
-            .filter(|row_bytes| *row_bytes <= MAX_DECODED)
-            .ok_or_else(invalid)?;
-        let bytes_per_pixel =
-            usize::try_from((colors * bits).div_ceil(8)).map_err(|_| invalid())?;
-        Ok(Predictor::Png {
-            bytes_per_pixel,
-            row_bytes,
-        })
     }
 }
 
@@ -126,19 +102,8 @@ fn filter(name: &Object, parms: Option<&Object>, resolve: &Resolve) -> Result<Fi
 }
 
 fn predictor(parms: Option<&Object>, resolve: &Resolve) -> Result<Predictor> {
-    let invalid = || Error::new(0, ErrorKind::InvalidDecodeParms);
-    let dict = match parms.map(resolve).transpose()? {
-        None | Some(Object::Null) => Dictionary::new(),
-        Some(Object::Dictionary(dict)) => dict,
-        Some(_) => return Err(invalid()),
-    };
-    let int = |key: &str, default: i64| match dict.get(key) {
-        None => Ok(default),
-        Some(value) => match resolve(value)? {
-            Object::Integer(n) => Ok(n),
-            _ => Err(invalid()),
-        },
-    };
+    let dict = parms_dictionary(parms, resolve)?;
+    let int = |key: &str, default: i64| integer_entry(&dict, key, default, resolve);
     let defaults = PredictorParms::default();
     Predictor::from_parms(PredictorParms {
         predictor: int("Predictor", defaults.predictor)?,
@@ -146,6 +111,26 @@ fn predictor(parms: Option<&Object>, resolve: &Resolve) -> Result<Predictor> {
         bits_per_component: int("BitsPerComponent", defaults.bits_per_component)?,
         columns: int("Columns", defaults.columns)?,
     })
+}
+
+/// A `/DecodeParms` entry: a dictionary, or none (missing or `null`).
+fn parms_dictionary(parms: Option<&Object>, resolve: &Resolve) -> Result<Dictionary> {
+    match parms.map(resolve).transpose()? {
+        None | Some(Object::Null) => Ok(Dictionary::new()),
+        Some(Object::Dictionary(dict)) => Ok(dict),
+        Some(_) => Err(Error::new(0, ErrorKind::InvalidDecodeParms)),
+    }
+}
+
+/// The integer at `key`, or `default` when it is missing.
+fn integer_entry(dict: &Dictionary, key: &str, default: i64, resolve: &Resolve) -> Result<i64> {
+    let Some(value) = dict.get(key) else {
+        return Ok(default);
+    };
+    match resolve(value)? {
+        Object::Integer(n) => Ok(n),
+        _ => Err(Error::new(0, ErrorKind::InvalidDecodeParms)),
+    }
 }
 
 /// Applies `filters` in order to `data`, never producing more than
@@ -158,6 +143,28 @@ pub(crate) fn decode(data: &[u8], filters: &[Filter], max_output: usize) -> Resu
         };
     }
     Ok(decoded)
+}
+
+/// The PNG predictor for `parms`, if its sizes are valid: Colors 1-32,
+/// BitsPerComponent 1, 2, 4, 8 or 16, Columns >= 1, a row <= MAX_DECODED.
+fn png_layout(parms: PredictorParms) -> Option<Predictor> {
+    let colors = u64::try_from(parms.colors)
+        .ok()
+        .filter(|c| (1..=MAX_COLORS).contains(c))?;
+    let bits = u64::try_from(parms.bits_per_component)
+        .ok()
+        .filter(|b| [1, 2, 4, 8, 16].contains(b))?;
+    let columns = u64::try_from(parms.columns).ok().filter(|c| *c >= 1)?;
+    let row_bytes = columns
+        .checked_mul(colors * bits)
+        .map(|row_bits| row_bits.div_ceil(8))
+        .and_then(|row_bytes| usize::try_from(row_bytes).ok())
+        .filter(|row_bytes| *row_bytes <= MAX_DECODED)?;
+    let bytes_per_pixel = usize::try_from((colors * bits).div_ceil(8)).ok()?;
+    Some(Predictor::Png {
+        bytes_per_pixel,
+        row_bytes,
+    })
 }
 
 fn unpredict(data: Vec<u8>, predictor: Predictor) -> Result<Vec<u8>> {
@@ -176,34 +183,43 @@ fn unpredict_png(data: &[u8], bytes_per_pixel: usize, row_bytes: usize) -> Resul
     let mut out = Vec::with_capacity(rows.len() * row_bytes);
     let mut previous = vec![0; row_bytes];
     for row in rows {
-        let (row_type, encoded) = (row[0], &row[1..]);
-        let mut current = vec![0u8; row_bytes];
-        for i in 0..row_bytes {
-            let left = if i >= bytes_per_pixel {
-                current[i - bytes_per_pixel]
-            } else {
-                0
-            };
-            let up = previous[i];
-            let up_left = if i >= bytes_per_pixel {
-                previous[i - bytes_per_pixel]
-            } else {
-                0
-            };
-            let prediction = match row_type {
-                0 => 0,
-                1 => left,
-                2 => up,
-                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-                4 => paeth(left, up, up_left),
-                _ => return Err(Error::new(0, ErrorKind::InvalidPredictor)),
-            };
-            current[i] = encoded[i].wrapping_add(prediction);
-        }
+        let current = unpredict_row(row[0], &row[1..], &previous, bytes_per_pixel)?;
         out.extend_from_slice(&current);
         previous = current;
     }
     Ok(out)
+}
+
+/// One row of type `row_type`, from its `encoded` bytes and the row above.
+fn unpredict_row(
+    row_type: u8,
+    encoded: &[u8],
+    previous: &[u8],
+    bytes_per_pixel: usize,
+) -> Result<Vec<u8>> {
+    let mut current = vec![0u8; encoded.len()];
+    for i in 0..encoded.len() {
+        let (left, up_left) = match i.checked_sub(bytes_per_pixel) {
+            Some(back) => (current[back], previous[back]),
+            None => (0, 0),
+        };
+        let prediction = predict(row_type, left, previous[i], up_left)
+            .ok_or_else(|| Error::new(0, ErrorKind::InvalidPredictor))?;
+        current[i] = encoded[i].wrapping_add(prediction);
+    }
+    Ok(current)
+}
+
+/// What row type `row_type` predicts from the neighbours; `None` past type 4.
+fn predict(row_type: u8, left: u8, up: u8, up_left: u8) -> Option<u8> {
+    match row_type {
+        0 => Some(0),
+        1 => Some(left),
+        2 => Some(up),
+        3 => Some(((u16::from(left) + u16::from(up)) / 2) as u8),
+        4 => Some(paeth(left, up, up_left)),
+        _ => None,
+    }
 }
 
 /// The neighbour closest to `left + up - up_left`, ties to left, then up.

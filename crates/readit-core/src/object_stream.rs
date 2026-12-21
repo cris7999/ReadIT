@@ -46,16 +46,13 @@ fn non_negative(value: Option<&Object>) -> Option<usize> {
 /// Pair `index` of the header: an object number and its offset after `/First`.
 fn header_pair(header: &[u8], index: usize) -> Option<(u32, usize)> {
     let mut lexer = Lexer::new(header, 0);
-    let mut next = || match lexer.next_token() {
+    let integers = std::iter::from_fn(|| match lexer.next_token() {
         Ok(Some(Token::Integer(n))) => Some(n),
         _ => None,
-    };
-    for _ in 0..index {
-        next()?;
-        next()?;
-    }
-    let number = u32::try_from(next()?).ok()?;
-    let offset = usize::try_from(next()?).ok()?;
+    });
+    let mut pair = integers.skip(index.checked_mul(2)?);
+    let number = u32::try_from(pair.next()?).ok()?;
+    let offset = usize::try_from(pair.next()?).ok()?;
     Some((number, offset))
 }
 
