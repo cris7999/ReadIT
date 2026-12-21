@@ -1,9 +1,13 @@
 //! A PDF document: the entry point of the crate (ISO 32000-2 §7.5).
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::object::{Dictionary, IndirectValue, ObjectId};
+use crate::object::{Dictionary, IndirectValue, Object, ObjectId};
 use crate::parser::parse_indirect;
 use crate::xref::{Xref, XrefEntry, load_xref};
+
+/// Longest chain of references `resolve` follows, so that `1 0 R` pointing
+/// to `2 0 R` pointing back to `1 0 R` ends in an error instead of a hang.
+const MAX_REFERENCE_CHAIN: usize = 32;
 
 /// Readers accept a header anywhere in the first 1024 bytes (ISO 32000-2 §7.5.2).
 const HEADER_SEARCH: usize = 1024;
@@ -60,6 +64,38 @@ impl Document {
         }
         Ok(Some(value))
     }
+
+    /// `object` itself, or what its chain of references points to. A missing
+    /// object reads as `null`. Streams are rejected: use them where a stream
+    /// is expected.
+    pub fn resolve(&self, object: &Object) -> Result<Object> {
+        let mut current = object.clone();
+        for _ in 0..MAX_REFERENCE_CHAIN {
+            let Object::Reference(id) = current else {
+                return Ok(current);
+            };
+            current = match self.get(id)? {
+                None => Object::Null,
+                Some(IndirectValue::Object(next)) => next,
+                Some(IndirectValue::Stream(_)) => {
+                    return Err(self.error_at(id, ErrorKind::UnexpectedStream));
+                }
+            };
+        }
+        match current {
+            Object::Reference(id) => Err(self.error_at(id, ErrorKind::ReferenceLoop)),
+            resolved => Ok(resolved),
+        }
+    }
+
+    /// An error located at the start of object `id`, or at 0 if it has none.
+    fn error_at(&self, id: ObjectId, kind: ErrorKind) -> Error {
+        let offset = match self.xref.get(id.number) {
+            Some(XrefEntry::InUse { offset, .. }) => offset,
+            _ => 0,
+        };
+        Error::new(offset, kind)
+    }
 }
 
 /// The version in `%PDF-x.y`, where `x` and `y` are single digits.
@@ -85,7 +121,7 @@ fn read_header(bytes: &[u8]) -> Result<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{Object, PdfString};
+    use crate::object::PdfString;
     use crate::test_pdf::pdf;
 
     fn two_objects() -> Vec<u8> {
@@ -160,5 +196,40 @@ mod tests {
         let doc = open(bytes);
         let error = doc.get(ObjectId::new(2, 0)).expect_err("should fail");
         assert_eq!(error.kind, ErrorKind::ObjectIdMismatch);
+    }
+
+    fn string(text: &str) -> Object {
+        Object::String(PdfString::new(text))
+    }
+
+    #[test]
+    fn resolve_follows_references_and_keeps_direct_objects() {
+        let doc = open(pdf(&["<< /Type /Catalog >>", "3 0 R", "(three)"]));
+        let reference = Object::Reference(ObjectId::new(2, 0));
+        assert_eq!(doc.resolve(&reference), Ok(string("three")));
+        assert_eq!(doc.resolve(&Object::Integer(5)), Ok(Object::Integer(5)));
+    }
+
+    #[test]
+    fn resolve_reads_a_missing_object_as_null() {
+        let doc = open(two_objects());
+        let missing = Object::Reference(ObjectId::new(9, 0));
+        assert_eq!(doc.resolve(&missing), Ok(Object::Null));
+    }
+
+    #[test]
+    fn resolve_rejects_reference_loops_and_streams() {
+        let doc = open(pdf(&[
+            "2 0 R",
+            "1 0 R",
+            "<< /Length 3 >>\nstream\nabc\nendstream",
+        ]));
+        let kind = |number| {
+            doc.resolve(&Object::Reference(ObjectId::new(number, 0)))
+                .expect_err("should fail")
+                .kind
+        };
+        assert_eq!(kind(1), ErrorKind::ReferenceLoop);
+        assert_eq!(kind(3), ErrorKind::UnexpectedStream);
     }
 }

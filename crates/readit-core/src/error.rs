@@ -28,6 +28,10 @@ pub enum ErrorKind {
     InvalidHeader,
     /// The xref points to an object whose `N G obj` names another object.
     ObjectIdMismatch,
+    /// A chain of references is longer than any real file needs: a loop.
+    ReferenceLoop,
+    /// A stream was found where a direct object was expected.
+    UnexpectedStream,
 }
 
 impl Error {
