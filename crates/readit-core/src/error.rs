@@ -46,6 +46,10 @@ pub enum ErrorKind {
     InvalidFlate,
     /// A stream decodes to more bytes than the limit allows.
     DecodedTooLarge,
+    /// `/DecodeParms` has values no predictor can use.
+    InvalidDecodeParms,
+    /// A PNG-predicted row starts with a type byte other than 0 to 4.
+    InvalidPredictor,
 }
 
 impl Error {

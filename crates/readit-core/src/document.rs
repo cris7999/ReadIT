@@ -1,7 +1,7 @@
 //! A PDF document: the entry point of the crate (ISO 32000-2 §7.5).
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::filter::{self, Filter};
+use crate::filter::{self, Filter, Predictor, PredictorParms};
 use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
 use crate::page::Page;
 use crate::page_tree::collect_pages;
@@ -107,14 +107,58 @@ impl Document {
 
     /// The data of `stream`, with its `/Filter` chain applied.
     pub fn decode_stream(&self, stream: &Stream) -> Result<Vec<u8>> {
-        let filters = match stream.dict.get("Filter") {
+        let names = self.one_or_many(stream.dict.get("Filter"))?;
+        let parms = self.one_or_many(stream.dict.get("DecodeParms"))?;
+        let filters = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| self.filter(name, parms.get(i)))
+            .collect::<Result<Vec<_>>>()?;
+        filter::decode(&stream.data, &filters, filter::MAX_DECODED)
+    }
+
+    /// `/Filter` and `/DecodeParms` hold one value or an array of them.
+    fn one_or_many(&self, entry: Option<&Object>) -> Result<Vec<Object>> {
+        Ok(match entry {
             None => Vec::new(),
-            Some(names) => match self.resolve(names)? {
-                Object::Array(names) => names.iter().map(filter).collect::<Result<_>>()?,
-                name => vec![filter(&name)?],
+            Some(entry) => match self.resolve(entry)? {
+                Object::Array(items) => items,
+                single => vec![single],
+            },
+        })
+    }
+
+    /// The filter `name` names, with its `/DecodeParms` entry `parms`.
+    fn filter(&self, name: &Object, parms: Option<&Object>) -> Result<Filter> {
+        match name {
+            Object::Name(name) if matches!(name.as_bytes(), b"FlateDecode" | b"Fl") => {
+                Ok(Filter::Flate(self.predictor(parms)?))
+            }
+            _ => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
+        }
+    }
+
+    fn predictor(&self, parms: Option<&Object>) -> Result<Predictor> {
+        let invalid = || Error::new(0, ErrorKind::InvalidDecodeParms);
+        let dict = match parms.map(|parms| self.resolve(parms)).transpose()? {
+            None | Some(Object::Null) => Dictionary::new(),
+            Some(Object::Dictionary(dict)) => dict,
+            Some(_) => return Err(invalid()),
+        };
+        let int = |key: &str, default: i64| match dict.get(key) {
+            None => Ok(default),
+            Some(value) => match self.resolve(value)? {
+                Object::Integer(n) => Ok(n),
+                _ => Err(invalid()),
             },
         };
-        filter::decode(&stream.data, &filters, filter::MAX_DECODED)
+        let defaults = PredictorParms::default();
+        Predictor::from_parms(PredictorParms {
+            predictor: int("Predictor", defaults.predictor)?,
+            colors: int("Colors", defaults.colors)?,
+            bits_per_component: int("BitsPerComponent", defaults.bits_per_component)?,
+            columns: int("Columns", defaults.columns)?,
+        })
     }
 
     /// An error located at the start of object `id`, or at 0 if it has none.
@@ -124,16 +168,6 @@ impl Document {
             _ => 0,
         };
         Error::new(offset, kind)
-    }
-}
-
-/// The filter a `/Filter` entry names, in full or abbreviated form.
-fn filter(name: &Object) -> Result<Filter> {
-    match name {
-        Object::Name(name) if matches!(name.as_bytes(), b"FlateDecode" | b"Fl") => {
-            Ok(Filter::Flate)
-        }
-        _ => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
     }
 }
 
@@ -345,6 +379,46 @@ mod tests {
                 .decode_stream(&stream(dict, b""))
                 .expect_err("unsupported");
             assert_eq!(error.kind, ErrorKind::UnsupportedFilter, "{dict}");
+        }
+    }
+
+    #[test]
+    fn decode_stream_applies_the_predictor_of_decode_parms() {
+        let doc = open(two_objects());
+        let predicted = [2, 1, 2, 3, 2, 1, 1, 1];
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&predicted, 6);
+        let dicts = [
+            "<< /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 3 >> >>",
+            "<< /Filter [/FlateDecode] /DecodeParms [<< /Predictor 12 /Columns 3 >>] >>",
+        ];
+        for dict in dicts {
+            assert_eq!(
+                doc.decode_stream(&stream(dict, &zlib)),
+                Ok(vec![1, 2, 3, 2, 3, 4]),
+                "{dict}"
+            );
+        }
+        let no_predictor = "<< /Filter /FlateDecode /DecodeParms [null] >>";
+        assert_eq!(
+            doc.decode_stream(&stream(no_predictor, &zlib)),
+            Ok(predicted.to_vec())
+        );
+    }
+
+    #[test]
+    fn decode_stream_rejects_malformed_decode_parms() {
+        let doc = open(two_objects());
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(b"", 6);
+        let dicts = [
+            "<< /Filter /FlateDecode /DecodeParms 5 >>",
+            "<< /Filter /FlateDecode /DecodeParms << /Predictor /Up >> >>",
+            "<< /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 0 >> >>",
+        ];
+        for dict in dicts {
+            let error = doc
+                .decode_stream(&stream(dict, &zlib))
+                .expect_err("malformed");
+            assert_eq!(error.kind, ErrorKind::InvalidDecodeParms, "{dict}");
         }
     }
 }
