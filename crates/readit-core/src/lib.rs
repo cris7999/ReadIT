@@ -7,6 +7,7 @@ pub mod document;
 pub mod error;
 mod lexer;
 pub mod object;
+pub mod page;
 pub mod parser;
 #[cfg(test)]
 mod test_pdf;
