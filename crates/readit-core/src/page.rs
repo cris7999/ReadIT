@@ -1,5 +1,59 @@
 //! Pages and their geometry (ISO 32000-2 §7.7.3.3, §14.11.2).
 
+use crate::object::{Dictionary, ObjectId};
+
+/// One page, with the attributes it inherits from the page tree applied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    id: ObjectId,
+    media_box: Rect,
+    crop_box: Rect,
+    rotation: Rotation,
+    resources: Dictionary,
+}
+
+impl Page {
+    pub(crate) fn new(
+        id: ObjectId,
+        media_box: Rect,
+        crop_box: Rect,
+        rotation: Rotation,
+        resources: Dictionary,
+    ) -> Self {
+        Self {
+            id,
+            media_box,
+            crop_box,
+            rotation,
+            resources,
+        }
+    }
+
+    /// The page object's id.
+    pub fn id(&self) -> ObjectId {
+        self.id
+    }
+
+    /// The physical size of the page.
+    pub fn media_box(&self) -> Rect {
+        self.media_box
+    }
+
+    /// The visible part of the page; the media box when the file sets none.
+    pub fn crop_box(&self) -> Rect {
+        self.crop_box
+    }
+
+    pub fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    /// Fonts, images and other resources the content uses; empty if none.
+    pub fn resources(&self) -> &Dictionary {
+        &self.resources
+    }
+}
+
 /// A rectangle in default user space units, with `left <= right` and
 /// `bottom <= top` and all coordinates finite. Built only through
 /// [`Rect::from_corners`], so no other kind of `Rect` can exist.
@@ -12,6 +66,15 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// US Letter, 8.5 × 11 inches: the media box of a page that sets none,
+    /// as other readers do.
+    pub const US_LETTER: Rect = Rect {
+        left: 0.0,
+        bottom: 0.0,
+        right: 612.0,
+        top: 792.0,
+    };
+
     /// The rectangle with opposite corners `(x0, y0)` and `(x1, y1)`, in any
     /// order, as PDF arrays allow. `None` if a coordinate is NaN or infinite.
     pub fn from_corners(x0: f64, y0: f64, x1: f64, y1: f64) -> Option<Self> {
@@ -90,12 +153,12 @@ mod tests {
 
     #[test]
     fn rect_is_normalized_whatever_corners_it_gets() {
-        let rect = Rect::from_corners(612.0, 792.0, 0.0, -10.0).expect("finite");
+        let rect = Rect::from_corners(612.0, 792.0, 10.0, -10.0).expect("finite");
         assert_eq!(
             (rect.left(), rect.bottom(), rect.right(), rect.top()),
-            (0.0, -10.0, 612.0, 792.0)
+            (10.0, -10.0, 612.0, 792.0)
         );
-        assert_eq!((rect.width(), rect.height()), (612.0, 802.0));
+        assert_eq!((rect.width(), rect.height()), (602.0, 802.0));
     }
 
     #[test]

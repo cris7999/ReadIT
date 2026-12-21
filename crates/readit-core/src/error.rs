@@ -34,6 +34,12 @@ pub enum ErrorKind {
     UnexpectedStream,
     /// `/Root` of the trailer is missing or is not a dictionary.
     InvalidCatalog,
+    /// `/Pages`, a node or its `/Kids` are not what a page tree needs.
+    InvalidPageTree,
+    /// The page tree reaches the same node twice.
+    PageTreeCycle,
+    /// A page attribute (`/MediaBox`, `/CropBox`, `/Rotate`, `/Resources`) is malformed.
+    InvalidPage,
 }
 
 impl Error {

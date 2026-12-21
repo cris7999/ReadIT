@@ -150,14 +150,7 @@ fn prev_offset(trailer: &Dictionary, section: usize) -> Result<Option<usize>> {
 mod tests {
     use super::*;
     use crate::object::ObjectId;
-    use crate::test_pdf::{pdf, update};
-
-    fn offset_of(bytes: &[u8], needle: &[u8]) -> usize {
-        bytes
-            .windows(needle.len())
-            .rposition(|w| w == needle)
-            .expect("needle present")
-    }
+    use crate::test_pdf::{offset_of, pdf, update};
 
     fn kind(bytes: &[u8]) -> ErrorKind {
         load_xref(bytes).expect_err("should fail").kind

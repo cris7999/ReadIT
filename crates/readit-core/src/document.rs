@@ -2,6 +2,8 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dictionary, IndirectValue, Object, ObjectId};
+use crate::page::Page;
+use crate::page_tree::collect_pages;
 use crate::parser::parse_indirect;
 use crate::xref::{Xref, XrefEntry, load_xref};
 
@@ -97,8 +99,13 @@ impl Document {
         }
     }
 
+    /// Every page, in order, with inherited attributes applied.
+    pub fn pages(&self) -> Result<Vec<Page>> {
+        collect_pages(self)
+    }
+
     /// An error located at the start of object `id`, or at 0 if it has none.
-    fn error_at(&self, id: ObjectId, kind: ErrorKind) -> Error {
+    pub(crate) fn error_at(&self, id: ObjectId, kind: ErrorKind) -> Error {
         let offset = match self.xref.get(id.number) {
             Some(XrefEntry::InUse { offset, .. }) => offset,
             _ => 0,
@@ -131,7 +138,7 @@ fn read_header(bytes: &[u8]) -> Result<Version> {
 mod tests {
     use super::*;
     use crate::object::PdfString;
-    use crate::test_pdf::pdf;
+    use crate::test_pdf::{offset_of, pdf};
 
     fn two_objects() -> Vec<u8> {
         pdf(&["<< /Type /Catalog >>", "(two)"])
@@ -197,10 +204,7 @@ mod tests {
     #[test]
     fn get_rejects_an_object_found_under_another_id() {
         let mut bytes = two_objects();
-        let at = bytes
-            .windows(7)
-            .position(|w| w == b"2 0 obj")
-            .expect("object 2 present");
+        let at = offset_of(&bytes, b"2 0 obj");
         bytes[at] = b'7';
         let doc = open(bytes);
         let error = doc.get(ObjectId::new(2, 0)).expect_err("should fail");
@@ -240,6 +244,19 @@ mod tests {
         };
         assert_eq!(kind(1), ErrorKind::ReferenceLoop);
         assert_eq!(kind(3), ErrorKind::UnexpectedStream);
+    }
+
+    #[test]
+    fn errors_point_at_the_offending_object() {
+        let bytes = pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Length 3 >>\nstream\nabc\nendstream",
+        ]);
+        let stream_at = offset_of(&bytes, b"2 0 obj");
+        let error = open(bytes)
+            .resolve(&Object::Reference(ObjectId::new(2, 0)))
+            .expect_err("should fail");
+        assert_eq!(error.offset, stream_at);
     }
 
     #[test]

@@ -35,6 +35,14 @@ pub(crate) fn update(mut base: Vec<u8>, objects: &[(u32, &str)]) -> Vec<u8> {
     base
 }
 
+/// Offset of the last occurrence of `needle` in `bytes`.
+pub(crate) fn offset_of(bytes: &[u8], needle: &[u8]) -> usize {
+    bytes
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .expect("needle present")
+}
+
 fn write_objects(out: &mut Vec<u8>, objects: &[(u32, &str)]) -> Vec<(u32, usize)> {
     objects
         .iter()
