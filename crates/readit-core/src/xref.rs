@@ -46,15 +46,23 @@ pub(crate) fn load_xref(bytes: &[u8]) -> Result<Xref> {
     let mut visited = HashSet::new();
     let mut entries = HashMap::new();
     let mut newest_trailer = None;
+    let mut visit = |offset: usize| match visited.insert(offset) {
+        true => Ok(offset),
+        false => Err(Error::new(offset, ErrorKind::XrefLoop)),
+    };
     loop {
-        if !visited.insert(offset) {
-            return Err(Error::new(offset, ErrorKind::XrefLoop));
+        let section = read_section(bytes, visit(offset)?)?;
+        // A hybrid file's classic table calls the objects of its object
+        // streams free; the stream /XRefStm points to has their real entries.
+        if let Some(hidden) = offset_entry(&section.trailer, "XRefStm", offset)? {
+            for (number, entry) in read_section(bytes, visit(hidden)?)?.entries {
+                entries.entry(number).or_insert(entry);
+            }
         }
-        let section = read_section(bytes, offset)?;
         for (number, entry) in section.entries {
             entries.entry(number).or_insert(entry);
         }
-        let prev = prev_offset(&section.trailer, offset)?;
+        let prev = offset_entry(&section.trailer, "Prev", offset)?;
         newest_trailer.get_or_insert(section.trailer);
         match prev {
             Some(prev) => offset = prev,
@@ -259,9 +267,9 @@ fn expect_integer(lexer: &mut Lexer<'_>) -> Result<i64> {
     }
 }
 
-/// `/Prev` of a trailer: the offset of the previous xref section, if any.
-fn prev_offset(trailer: &Dictionary, section: usize) -> Result<Option<usize>> {
-    match trailer.get("Prev") {
+/// The offset in `key` of a trailer (`/Prev`, `/XRefStm`), if it has one.
+fn offset_entry(trailer: &Dictionary, key: &str, section: usize) -> Result<Option<usize>> {
+    match trailer.get(key) {
         None => Ok(None),
         Some(Object::Integer(n)) => usize::try_from(*n)
             .map(Some)
@@ -504,5 +512,43 @@ mod tests {
         assert_eq!(kind(bytes), ErrorKind::InvalidXref);
         let not_xref = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Length 0 >>\nstream\n\nendstream\nendobj\nstartxref\n9\n%%EOF";
         assert_eq!(kind(not_xref), ErrorKind::InvalidXref);
+    }
+
+    /// A hybrid file: object 2 at offset 9, which its classic table calls
+    /// free and its `/XRefStm` (entries `xref_stm` in its trailer) lists.
+    fn hybrid(xref_stm: impl Fn(usize, usize) -> String) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n2 0 obj\n(two)\nendobj\n".to_vec();
+        let stream = out.len();
+        out.extend_from_slice(
+            b"9 0 obj\n<< /Type /XRef /W [1 2 1] /Index [2 1] /Length 4 >>\nstream\n",
+        );
+        out.extend_from_slice(&[1, 0, 9, 0]);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let table = out.len();
+        out.extend_from_slice(b"xref\n0 3\n");
+        for _ in 0..3 {
+            out.extend_from_slice(b"0000000000 65535 f \n");
+        }
+        let trailer = format!(
+            "trailer\n<< /Size 3 {} >>\nstartxref\n{table}\n%%EOF",
+            xref_stm(stream, table)
+        );
+        out.extend_from_slice(trailer.as_bytes());
+        out
+    }
+
+    #[test]
+    fn hybrid_files_take_hidden_entries_from_xref_stm() {
+        let xref = load_xref(&hybrid(|stream, _| format!("/XRefStm {stream}"))).expect("load");
+        assert_eq!(xref.get(2), in_use(9));
+        assert_eq!(xref.get(1), Some(XrefEntry::Free));
+    }
+
+    #[test]
+    fn xref_stm_that_loops_or_is_malformed_is_rejected() {
+        let looping = hybrid(|_, table| format!("/XRefStm {table}"));
+        assert_eq!(kind(&looping), ErrorKind::XrefLoop);
+        let not_a_number = hybrid(|_, _| "/XRefStm /Foo".to_string());
+        assert_eq!(kind(&not_a_number), ErrorKind::InvalidXref);
     }
 }
