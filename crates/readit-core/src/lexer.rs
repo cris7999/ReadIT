@@ -1,0 +1,258 @@
+//! Splits PDF bytes into tokens (ISO 32000-2 §7.2).
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::object::Name;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Token<'a> {
+    Integer(i64),
+    Real(f64),
+    /// A literal `( )` or hex `< >` string, already decoded.
+    String(Vec<u8>),
+    Name(Name),
+    ArrayStart,
+    ArrayEnd,
+    DictStart,
+    DictEnd,
+    /// Any other run of regular characters: `true`, `obj`, `R`, `stream`...
+    Keyword(&'a [u8]),
+}
+
+pub(crate) fn is_whitespace(b: u8) -> bool {
+    matches!(b, b'\0' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
+}
+
+fn is_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn is_regular(b: u8) -> bool {
+    !is_whitespace(b) && !is_delimiter(b)
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    char::from(b)
+        .to_digit(16)
+        .and_then(|d| u8::try_from(d).ok())
+}
+
+/// A run of regular characters is a number if it only has digits, signs and a dot.
+fn number<'a>(word: &[u8]) -> Option<Token<'a>> {
+    let numeric = word
+        .iter()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.'));
+    if !numeric {
+        return None;
+    }
+    let text = std::str::from_utf8(word).ok()?;
+    match text.parse::<i64>() {
+        Ok(i) => Some(Token::Integer(i)),
+        Err(_) => text.parse::<f64>().ok().map(Token::Real),
+    }
+}
+
+pub(crate) struct Lexer<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Lexer<'a> {
+    pub(crate) fn new(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub(crate) fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    pub(crate) fn error(&self, kind: ErrorKind) -> Error {
+        Error::new(self.pos, kind)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, ahead: usize) -> Option<u8> {
+        self.bytes.get(self.pos + ahead).copied()
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        let found = self.peek() == Some(b);
+        if found {
+            self.pos += 1;
+        }
+        found
+    }
+
+    pub(crate) fn skip_whitespace_and_comments(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b'%' {
+                self.skip_comment();
+            } else if is_whitespace(b) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_comment(&mut self) {
+        while self.peek().is_some_and(|b| b != b'\n' && b != b'\r') {
+            self.pos += 1;
+        }
+    }
+
+    /// The next token, or `None` at the end of the input.
+    pub(crate) fn next_token(&mut self) -> Result<Option<Token<'a>>> {
+        self.skip_whitespace_and_comments();
+        let Some(b) = self.peek() else {
+            return Ok(None);
+        };
+        let token = match (b, self.peek_at(1)) {
+            (b'(', _) => Token::String(self.literal_string()?),
+            (b'<', Some(b'<')) => self.punct(2, Token::DictStart),
+            (b'<', _) => Token::String(self.hex_string()?),
+            (b'>', Some(b'>')) => self.punct(2, Token::DictEnd),
+            (b'[', _) => self.punct(1, Token::ArrayStart),
+            (b']', _) => self.punct(1, Token::ArrayEnd),
+            (b'/', _) => Token::Name(self.name()),
+            _ => self.regular_token(),
+        };
+        Ok(Some(token))
+    }
+
+    fn punct(&mut self, len: usize, token: Token<'a>) -> Token<'a> {
+        self.pos += len;
+        token
+    }
+
+    fn regular_token(&mut self) -> Token<'a> {
+        let start = self.pos;
+        while self.peek().is_some_and(is_regular) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            // A stray delimiter such as `)` or `{`: hand it to the parser to reject.
+            self.pos += 1;
+        }
+        let word = &self.bytes[start..self.pos];
+        number(word).unwrap_or(Token::Keyword(word))
+    }
+
+    fn literal_string(&mut self) -> Result<Vec<u8>> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut out = Vec::new();
+        let mut depth = 1usize;
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'\\' => {
+                    self.escape(&mut out);
+                    continue;
+                }
+                b'\r' => {
+                    // An unescaped end of line is always read as `\n`.
+                    self.eat(b'\n');
+                    out.push(b'\n');
+                    continue;
+                }
+                _ => {}
+            }
+            if depth == 0 {
+                return Ok(out);
+            }
+            out.push(b);
+        }
+        Err(Error::new(start, ErrorKind::UnterminatedString))
+    }
+
+    fn escape(&mut self, out: &mut Vec<u8>) {
+        let Some(b) = self.peek() else { return };
+        self.pos += 1;
+        match b {
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0C),
+            b'0'..=b'7' => out.push(self.octal(b)),
+            b'\r' => {
+                // Backslash + end of line continues the string on the next line.
+                self.eat(b'\n');
+            }
+            b'\n' => {}
+            other => out.push(other),
+        }
+    }
+
+    fn octal(&mut self, first: u8) -> u8 {
+        let mut value = u32::from(first - b'0');
+        for _ in 0..2 {
+            match self.peek() {
+                Some(d @ b'0'..=b'7') => {
+                    value = value * 8 + u32::from(d - b'0');
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        // High-order overflow is ignored (ISO 32000-2 §7.3.4.2).
+        value.to_le_bytes()[0]
+    }
+
+    fn hex_string(&mut self) -> Result<Vec<u8>> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut digits = Vec::new();
+        loop {
+            let Some(b) = self.peek() else {
+                return Err(Error::new(start, ErrorKind::UnterminatedString));
+            };
+            if b == b'>' {
+                self.pos += 1;
+                break;
+            }
+            if !is_whitespace(b) {
+                let digit = hex_value(b).ok_or_else(|| self.error(ErrorKind::InvalidHexString))?;
+                digits.push(digit);
+            }
+            self.pos += 1;
+        }
+        if digits.len() % 2 == 1 {
+            digits.push(0);
+        }
+        Ok(digits
+            .chunks(2)
+            .map(|pair| pair[0] << 4 | pair[1])
+            .collect())
+    }
+
+    fn name(&mut self) -> Name {
+        self.pos += 1;
+        let mut out = Vec::new();
+        while let Some(b) = self.peek().filter(|&b| is_regular(b)) {
+            self.pos += 1;
+            let decoded = if b == b'#' { self.hex_pair() } else { None };
+            out.push(decoded.unwrap_or(b));
+        }
+        Name::new(out)
+    }
+
+    fn hex_pair(&mut self) -> Option<u8> {
+        let hi = hex_value(self.peek()?)?;
+        let lo = hex_value(self.peek_at(1)?)?;
+        self.pos += 2;
+        Some(hi << 4 | lo)
+    }
+}

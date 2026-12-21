@@ -1,0 +1,111 @@
+//! The PDF object model (ISO 32000-2 §7.3). Terms follow `docs/GLOSSARY.md`.
+
+use std::collections::HashMap;
+
+/// Identity of an indirect object: the `12 0` in `12 0 obj` and `12 0 R`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId {
+    pub number: u32,
+    pub generation: u16,
+}
+
+impl ObjectId {
+    pub fn new(number: u32, generation: u16) -> Self {
+        Self { number, generation }
+    }
+}
+
+/// A name such as `/Type`: stored without the slash, with `#xx` escapes decoded.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Name(Vec<u8>);
+
+impl Name {
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(bytes.into())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<&str> for Name {
+    fn from(s: &str) -> Self {
+        Self::new(s.as_bytes())
+    }
+}
+
+/// The bytes of a string object, after escape or hex decoding.
+/// The text encoding is not interpreted at this level.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PdfString(Vec<u8>);
+
+impl PdfString {
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(bytes.into())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A mapping from names to objects, written `<< ... >>`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Dictionary(HashMap<Name, Object>);
+
+impl Dictionary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, key: Name, value: Object) {
+        self.0.insert(key, value);
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Object> {
+        self.0.get(&Name::from(key))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Name, &Object)> {
+        self.0.iter()
+    }
+}
+
+/// A stream: a dictionary plus raw bytes, still encoded by its `/Filter`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stream {
+    pub dict: Dictionary,
+    pub data: Vec<u8>,
+}
+
+/// The body of an indirect object: a direct object or a stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndirectValue {
+    Object(Object),
+    Stream(Stream),
+}
+
+/// A direct PDF object. Streams are not here on purpose: a stream can only
+/// be the body of an indirect object, so it cannot appear inside an array or
+/// a dictionary.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Object {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Real(f64),
+    String(PdfString),
+    Name(Name),
+    Array(Vec<Object>),
+    Dictionary(Dictionary),
+    Reference(ObjectId),
+}
