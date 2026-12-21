@@ -32,6 +32,8 @@ pub enum ErrorKind {
     ReferenceLoop,
     /// A stream was found where a direct object was expected.
     UnexpectedStream,
+    /// `/Root` of the trailer is missing or is not a dictionary.
+    InvalidCatalog,
 }
 
 impl Error {

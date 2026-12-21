@@ -88,6 +88,15 @@ impl Document {
         }
     }
 
+    /// The document catalog: the dictionary `/Root` of the trailer points to.
+    pub fn catalog(&self) -> Result<Dictionary> {
+        let root = self.trailer().get("Root").unwrap_or(&Object::Null);
+        match self.resolve(root)? {
+            Object::Dictionary(catalog) => Ok(catalog),
+            _ => Err(Error::new(0, ErrorKind::InvalidCatalog)),
+        }
+    }
+
     /// An error located at the start of object `id`, or at 0 if it has none.
     fn error_at(&self, id: ObjectId, kind: ErrorKind) -> Error {
         let offset = match self.xref.get(id.number) {
@@ -231,5 +240,26 @@ mod tests {
         };
         assert_eq!(kind(1), ErrorKind::ReferenceLoop);
         assert_eq!(kind(3), ErrorKind::UnexpectedStream);
+    }
+
+    #[test]
+    fn catalog_is_the_dictionary_root_points_to() {
+        let catalog = open(two_objects())
+            .catalog()
+            .expect("should have a catalog");
+        assert_eq!(
+            catalog.get("Type"),
+            Some(&Object::Name(crate::object::Name::new("Catalog")))
+        );
+    }
+
+    #[test]
+    fn missing_or_non_dictionary_root_is_rejected() {
+        let kind = |bytes| open(bytes).catalog().expect_err("should fail").kind;
+        assert_eq!(kind(pdf(&[])), ErrorKind::InvalidCatalog);
+        assert_eq!(
+            kind(pdf(&["(not a dictionary)"])),
+            ErrorKind::InvalidCatalog
+        );
     }
 }
