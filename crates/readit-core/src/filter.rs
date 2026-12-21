@@ -3,6 +3,12 @@
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::object::{Dictionary, Object, Stream};
+
+/// Turns an entry of a stream dictionary into a direct object. A document
+/// follows references; an xref stream, read before any document exists and
+/// whose entries must be direct, takes them as they are.
+pub(crate) type Resolve<'a> = dyn Fn(&Object) -> Result<Object> + 'a;
 
 /// Most bytes one stream may decode to: a few bytes of a hostile file can
 /// inflate to gigabytes (a "decompression bomb").
@@ -83,6 +89,63 @@ impl Predictor {
             row_bytes,
         })
     }
+}
+
+/// The data of `stream`, with the filters of its `/Filter` and
+/// `/DecodeParms` entries applied.
+pub(crate) fn decode_stream(stream: &Stream, resolve: &Resolve) -> Result<Vec<u8>> {
+    let names = one_or_many(stream.dict.get("Filter"), resolve)?;
+    let parms = one_or_many(stream.dict.get("DecodeParms"), resolve)?;
+    let filters = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| filter(name, parms.get(i), resolve))
+        .collect::<Result<Vec<_>>>()?;
+    decode(&stream.data, &filters, MAX_DECODED)
+}
+
+/// `/Filter` and `/DecodeParms` hold one value or an array of them.
+fn one_or_many(entry: Option<&Object>, resolve: &Resolve) -> Result<Vec<Object>> {
+    Ok(match entry {
+        None => Vec::new(),
+        Some(entry) => match resolve(entry)? {
+            Object::Array(items) => items,
+            single => vec![single],
+        },
+    })
+}
+
+/// The filter `name` names, with its `/DecodeParms` entry `parms`.
+fn filter(name: &Object, parms: Option<&Object>, resolve: &Resolve) -> Result<Filter> {
+    match name {
+        Object::Name(name) if matches!(name.as_bytes(), b"FlateDecode" | b"Fl") => {
+            Ok(Filter::Flate(predictor(parms, resolve)?))
+        }
+        _ => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
+    }
+}
+
+fn predictor(parms: Option<&Object>, resolve: &Resolve) -> Result<Predictor> {
+    let invalid = || Error::new(0, ErrorKind::InvalidDecodeParms);
+    let dict = match parms.map(resolve).transpose()? {
+        None | Some(Object::Null) => Dictionary::new(),
+        Some(Object::Dictionary(dict)) => dict,
+        Some(_) => return Err(invalid()),
+    };
+    let int = |key: &str, default: i64| match dict.get(key) {
+        None => Ok(default),
+        Some(value) => match resolve(value)? {
+            Object::Integer(n) => Ok(n),
+            _ => Err(invalid()),
+        },
+    };
+    let defaults = PredictorParms::default();
+    Predictor::from_parms(PredictorParms {
+        predictor: int("Predictor", defaults.predictor)?,
+        colors: int("Colors", defaults.colors)?,
+        bits_per_component: int("BitsPerComponent", defaults.bits_per_component)?,
+        columns: int("Columns", defaults.columns)?,
+    })
 }
 
 /// Applies `filters` in order to `data`, never producing more than

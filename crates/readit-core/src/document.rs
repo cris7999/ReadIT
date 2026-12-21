@@ -1,7 +1,7 @@
 //! A PDF document: the entry point of the crate (ISO 32000-2 §7.5).
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::filter::{self, Filter, Predictor, PredictorParms};
+use crate::filter;
 use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
 use crate::page::Page;
 use crate::page_tree::collect_pages;
@@ -107,58 +107,7 @@ impl Document {
 
     /// The data of `stream`, with its `/Filter` chain applied.
     pub fn decode_stream(&self, stream: &Stream) -> Result<Vec<u8>> {
-        let names = self.one_or_many(stream.dict.get("Filter"))?;
-        let parms = self.one_or_many(stream.dict.get("DecodeParms"))?;
-        let filters = names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| self.filter(name, parms.get(i)))
-            .collect::<Result<Vec<_>>>()?;
-        filter::decode(&stream.data, &filters, filter::MAX_DECODED)
-    }
-
-    /// `/Filter` and `/DecodeParms` hold one value or an array of them.
-    fn one_or_many(&self, entry: Option<&Object>) -> Result<Vec<Object>> {
-        Ok(match entry {
-            None => Vec::new(),
-            Some(entry) => match self.resolve(entry)? {
-                Object::Array(items) => items,
-                single => vec![single],
-            },
-        })
-    }
-
-    /// The filter `name` names, with its `/DecodeParms` entry `parms`.
-    fn filter(&self, name: &Object, parms: Option<&Object>) -> Result<Filter> {
-        match name {
-            Object::Name(name) if matches!(name.as_bytes(), b"FlateDecode" | b"Fl") => {
-                Ok(Filter::Flate(self.predictor(parms)?))
-            }
-            _ => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
-        }
-    }
-
-    fn predictor(&self, parms: Option<&Object>) -> Result<Predictor> {
-        let invalid = || Error::new(0, ErrorKind::InvalidDecodeParms);
-        let dict = match parms.map(|parms| self.resolve(parms)).transpose()? {
-            None | Some(Object::Null) => Dictionary::new(),
-            Some(Object::Dictionary(dict)) => dict,
-            Some(_) => return Err(invalid()),
-        };
-        let int = |key: &str, default: i64| match dict.get(key) {
-            None => Ok(default),
-            Some(value) => match self.resolve(value)? {
-                Object::Integer(n) => Ok(n),
-                _ => Err(invalid()),
-            },
-        };
-        let defaults = PredictorParms::default();
-        Predictor::from_parms(PredictorParms {
-            predictor: int("Predictor", defaults.predictor)?,
-            colors: int("Colors", defaults.colors)?,
-            bits_per_component: int("BitsPerComponent", defaults.bits_per_component)?,
-            columns: int("Columns", defaults.columns)?,
-        })
+        filter::decode_stream(stream, &|object| self.resolve(object))
     }
 
     /// An error located at the start of object `id`, or at 0 if it has none.
