@@ -83,8 +83,23 @@ fn metadata(doc: &Document, out: &mut String) {
             true => format_pdf_date(&text).unwrap_or(text),
             false => text,
         };
-        line(out, key, shown);
+        line(out, key, printable(&shown));
     }
+}
+
+/// `text` without the characters a file could use to control the terminal,
+/// forge lines of the report or reorder them. Line breaks and tabs become
+/// spaces.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            // Bidirectional overrides and isolates.
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
+            c if c.is_control() => char::REPLACEMENT_CHARACTER,
+            c => c,
+        })
+        .collect()
 }
 
 /// `label:` padded to a column, then `value`.
@@ -170,6 +185,26 @@ mod tests {
             report.contains("Info:           error: InvalidInfo"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn metadata_cannot_control_the_terminal_or_forge_lines() {
+        // ESC [31m, then a line break and a right-to-left override.
+        let bytes = pdf_with_trailer(
+            &[
+                CATALOG,
+                "<< /Type /Pages /Kids [] >>",
+                "<< /Title <FEFF001B005B00330031006D0041000D000A0042202E0043> \
+                 /ModDate (a\\nb) >>",
+            ],
+            "/Info 3 0 R",
+        );
+        let report = report_of(bytes);
+        assert!(
+            report.contains("Title:          \u{FFFD}[31mA  B\u{FFFD}C\n"),
+            "{report:?}"
+        );
+        assert!(report.contains("ModDate:        a b\n"), "{report:?}");
     }
 
     #[test]
