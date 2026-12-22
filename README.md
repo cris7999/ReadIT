@@ -63,6 +63,10 @@ cargo build --workspace
 bash scripts/check.sh   # formato, clippy y tests: lo mismo que ejecuta la CI
 ```
 
+Los ejecutables para Windows y Linux los construye GitHub: `gh workflow run
+package.yml`, y al terminar se descargan de la pestaña *Actions*. Antes de
+publicarlos para todo el mundo falta reunir las licencias de las bibliotecas.
+
 ## Uso
 
 La ventana:

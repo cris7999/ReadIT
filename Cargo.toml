@@ -39,3 +39,10 @@ vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
 # The dialog that asks for a file.
 rfd = "0.18.0"
+
+# What people download: slower to build, faster and smaller to run.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true

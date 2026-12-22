@@ -1,0 +1,63 @@
+# Builds what people download. It runs by hand: `gh workflow run package.yml`.
+name: Package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: package (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            built: readit-app.exe
+            program: ReadIT.exe
+            # Nothing else to install: the C library goes inside.
+            rustflags: -C target-feature=+crt-static
+          - name: linux
+            # An old system, so that it also runs in others that are not new.
+            os: ubuntu-22.04
+            built: readit-app
+            program: readit
+            rustflags: ""
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --profile dist -p readit-app
+      - name: Collect
+        run: |
+          mkdir -p package/licenses
+          cp "target/dist/${{ matrix.built }}" "package/${{ matrix.program }}"
+          cp LICENSE-MIT LICENSE-APACHE package/licenses/
+          cp crates/readit-render/assets/fonts/LICENSE_FOXIT package/licenses/
+      - name: Check that it opens a file and stays open
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $pdf = "$pwd\sample.pdf"
+          python -c "import sys; open(sys.argv[1], 'wb').write(b'%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF')" $pdf
+          $app = Start-Process package\ReadIT.exe -ArgumentList $pdf -PassThru
+          Start-Sleep 8
+          if ($app.HasExited) { throw "it closed with code $($app.ExitCode)" }
+          Stop-Process $app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReadIT-${{ matrix.name }}
+          path: package
