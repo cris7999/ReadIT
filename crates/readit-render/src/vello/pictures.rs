@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use vello_cpu::kurbo::{Affine, BezPath, Rect, Shape as _};
 use vello_cpu::peniko::{ImageAlphaType, ImageQuality};
 use vello_cpu::{PixelMetadata, Pixmap};
 
 use crate::display_list::Color;
 use crate::geometry::{Matrix, Point};
+use crate::picture::PIXELS_TOGETHER;
 use crate::picture::{Colors, Picture, Raster};
 use crate::vello::MAX_COORDINATE;
 
@@ -59,49 +61,50 @@ impl Source<'_> {
     /// The picture with this size.
     pub(super) fn pixmap(&self, width: u16, height: u16) -> Pixmap {
         let size = (usize::from(width), usize::from(height));
-        let mut rgba = Vec::with_capacity(size.0 * size.1 * 4);
-        let may_have_transparency = match self {
+        let (rgba, may_have_transparency) = match self {
             Source::Picture(picture) => {
-                match &picture.colors {
+                let mut rgba = match &picture.colors {
                     Colors::Gray(raster) => {
-                        let raster = raster.resized(size.0, size.1);
-                        rgba.extend(
-                            raster
-                                .pixels()
-                                .flat_map(|[gray]| [*gray, *gray, *gray, 255]),
-                        );
+                        painted(raster, size, |[gray]| [*gray, *gray, *gray, 255])
                     }
-                    Colors::Rgb(raster) => {
-                        let raster = raster.resized(size.0, size.1);
-                        rgba.extend(raster.pixels().flat_map(|[r, g, b]| [*r, *g, *b, 255]));
-                    }
-                }
+                    Colors::Rgb(raster) => painted(raster, size, |[r, g, b]| [*r, *g, *b, 255]),
+                };
                 if let Some(alpha) = &picture.alpha {
                     let alpha = alpha.resized(size.0, size.1);
-                    for (pixel, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha.bytes())
-                    {
-                        pixel[3] = *alpha;
-                    }
+                    let pixels = rgba.par_iter_mut().zip(alpha.bytes());
+                    pixels
+                        .with_min_len(PIXELS_TOGETHER)
+                        .for_each(|(pixel, alpha)| pixel[3] = *alpha);
                 }
-                picture.alpha.is_some()
+                (rgba, picture.alpha.is_some())
             }
             Source::Stencil(stencil, color) => {
                 let [red, green, blue] =
                     [color.red, color.green, color.blue].map(|part| (part * 255.0 + 0.5) as u8);
-                let stencil = stencil.resized(size.0, size.1);
-                rgba.extend(stencil.bytes().iter().flat_map(|part| {
+                let rgba = painted(stencil, size, |[part]| {
                     let alpha = (f32::from(*part) * color.alpha + 0.5) as u8;
                     [red, green, blue, alpha]
-                }));
-                true
+                });
+                (rgba, true)
             }
         };
         let metadata = PixelMetadata {
             may_have_transparency,
             alpha_type: ImageAlphaType::Alpha,
         };
-        Pixmap::from_parts(rgba, width, height, metadata)
+        Pixmap::from_parts(rgba.into_flattened(), width, height, metadata)
     }
+}
+
+/// The pixels of `raster` with another size, each turned into a color.
+fn painted<const N: usize>(
+    raster: &Raster<N>,
+    (width, height): (usize, usize),
+    color: impl Fn(&[u8; N]) -> [u8; 4] + Sync + Send,
+) -> Vec<[u8; 4]> {
+    let raster = raster.resized(width, height);
+    let pixels = raster.pixels().par_iter().with_min_len(PIXELS_TOGETHER);
+    pixels.map(color).collect()
 }
 
 #[derive(Clone, Copy)]

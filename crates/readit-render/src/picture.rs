@@ -1,5 +1,15 @@
 //! Pictures ready to be drawn, and how they shrink.
 
+use std::borrow::Cow;
+
+use rayon::prelude::*;
+
+/// Fewer pixels than this are not worth another thread.
+pub(crate) const PIXELS_TOGETHER: usize = 1 << 14;
+
+/// Rows that a thread resizes at once.
+const ROWS_TOGETHER: usize = 16;
+
 /// Rows of pixels from the top, each with `N` bytes. Never empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Raster<const N: usize> {
@@ -64,38 +74,51 @@ impl<const N: usize> Raster<N> {
         &self.bytes
     }
 
-    pub fn pixels(&self) -> impl Iterator<Item = &[u8; N]> {
-        self.bytes.as_chunks().0.iter()
+    pub fn pixels(&self) -> &[[u8; N]] {
+        self.bytes.as_chunks().0
     }
 
     /// The same picture with another size, of at least one pixel. Each pixel
     /// is the average of what it covers, so that thin lines do not vanish.
-    pub fn resized(&self, width: usize, height: usize) -> Self {
+    pub fn resized(&self, width: usize, height: usize) -> Cow<'_, Self> {
         if (width, height) == self.size() {
-            return self.clone();
+            return Cow::Borrowed(self);
         }
         let columns = Span::split(self.width, width);
-        let mut bytes = Vec::with_capacity(width * height * N);
+        let rows = Span::split(self.height, height);
+        let mut bytes = vec![0; width * height * N];
+        let parts = bytes.par_chunks_mut(width * N * ROWS_TOGETHER);
+        parts
+            .zip(rows.par_chunks(ROWS_TOGETHER))
+            .for_each(|(out, rows)| self.shrink_rows(rows, &columns, out));
+        Cow::Owned(Self {
+            width,
+            height,
+            bytes,
+        })
+    }
+
+    /// Writes in `out` some rows of the picture with other columns and rows.
+    fn shrink_rows(&self, rows: &[Span], columns: &[Span], out: &mut [u8]) {
+        let width = columns.len();
         let mut row = vec![[0.0; N]; width];
+        let mut sums = row.clone();
         // The last row of one pixel is often the first of the next one.
         let mut row_number = None;
-        for rows in Span::split(self.height, height) {
-            let mut sums = vec![[0.0; N]; width];
+        for (rows, out) in rows.iter().zip(out.chunks_exact_mut(width * N)) {
+            sums.fill([0.0; N]);
             for (y, weight) in rows.weights() {
                 if row_number != Some(y) {
-                    self.shrink_row(y, &columns, &mut row);
+                    self.shrink_row(y, columns, &mut row);
                     row_number = Some(y);
                 }
                 for (sum, pixel) in sums.as_flattened_mut().iter_mut().zip(row.as_flattened()) {
                     *sum += pixel * weight;
                 }
             }
-            bytes.extend(sums.as_flattened().iter().map(|sum| (sum + 0.5) as u8));
-        }
-        Self {
-            width,
-            height,
-            bytes,
+            for (byte, sum) in out.iter_mut().zip(sums.as_flattened()) {
+                *byte = (sum + 0.5) as u8;
+            }
         }
     }
 
@@ -177,22 +200,22 @@ mod tests {
     #[test]
     fn shrinking_averages_what_each_pixel_covers() {
         let four = gray(4, 2, &[0, 100, 200, 200, 0, 100, 0, 0]);
-        assert_eq!(four.resized(2, 1), gray(2, 1, &[50, 100]));
-        assert_eq!(four.resized(4, 2), four);
+        assert_eq!(*four.resized(2, 1), gray(2, 1, &[50, 100]));
+        assert_eq!(*four.resized(4, 2), four);
         // One pixel and a half for each.
         assert_eq!(
-            gray(3, 1, &[0, 90, 240]).resized(2, 1),
+            *gray(3, 1, &[0, 90, 240]).resized(2, 1),
             gray(2, 1, &[30, 190])
         );
         let colors = Raster::<3>::new(2, 1, vec![0, 10, 20, 100, 30, 40]).expect("two pixels");
-        assert_eq!(colors.resized(1, 1).bytes(), [50, 20, 30]);
+        assert_eq!(*colors.resized(1, 1).bytes(), [50, 20, 30]);
     }
 
     #[test]
     fn growing_repeats_pixels() {
         let two = gray(2, 1, &[10, 20]);
         assert_eq!(
-            two.resized(4, 2),
+            *two.resized(4, 2),
             gray(4, 2, &[10, 10, 20, 20, 10, 10, 20, 20])
         );
     }
@@ -200,7 +223,8 @@ mod tests {
     #[test]
     fn a_plain_color_does_not_change() {
         for (width, height) in [(7, 5), (1, 1), (31, 3), (99, 101)] {
-            let plain = gray(97, 89, &[255; 97 * 89]).resized(width, height);
+            let plain = gray(97, 89, &[255; 97 * 89]);
+            let plain = plain.resized(width, height);
             assert!(plain.bytes().iter().all(|byte| *byte == 255), "{width}");
         }
     }

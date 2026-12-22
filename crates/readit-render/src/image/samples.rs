@@ -1,7 +1,9 @@
 //! The numbers an image is made of, before they are colors.
 
+use rayon::prelude::*;
+
 use crate::color::ColorSpace;
-use crate::picture::{Colors, Raster};
+use crate::picture::{Colors, PIXELS_TOGETHER, Raster};
 
 /// Rows of pixels from the top, each with `components` numbers.
 #[derive(Debug, PartialEq, Eq)]
@@ -30,24 +32,38 @@ impl Samples {
         let length = row_length
             .checked_mul(height)
             .filter(|n| (1..=limit).contains(n))?;
-        let mut values = Vec::with_capacity(length);
-        match bits {
-            8 => values.extend_from_slice(&data[..data.len().min(length)]),
-            16 => values.extend(data.iter().step_by(2).take(length)),
+        let values = match bits {
+            8 => {
+                let mut values = data[..data.len().min(length)].to_vec();
+                values.resize(length, 0);
+                values
+            }
+            16 => {
+                let mut values: Vec<u8> = data.iter().step_by(2).take(length).copied().collect();
+                values.resize(length, 0);
+                values
+            }
             1 | 2 | 4 => {
                 let mask = (1 << bits) - 1;
                 let row_bytes = (row_length * bits as usize).div_ceil(8);
-                for row in data.chunks(row_bytes).take(height) {
-                    let numbers = row.iter().flat_map(|byte| {
-                        let shifts = (0..8 / bits).rev();
-                        shifts.map(move |i| (byte >> (i * bits)) & mask)
-                    });
-                    values.extend(numbers.take(row_length));
-                }
+                let together = PIXELS_TOGETHER.div_ceil(row_length);
+                let mut values = vec![0; length];
+                let rows = values
+                    .par_chunks_mut(row_length)
+                    .zip(data.par_chunks(row_bytes));
+                rows.with_min_len(together).for_each(|(values, row)| {
+                    for (values, byte) in values.chunks_mut(8 / bits as usize).zip(row) {
+                        let mut byte = u32::from(*byte);
+                        for value in values {
+                            byte <<= bits;
+                            *value = (byte >> 8) as u8 & mask;
+                        }
+                    }
+                });
+                values
             }
             _ => return None,
-        }
-        values.resize(length, 0);
+        };
         Some(Self {
             width,
             height,
@@ -57,12 +73,13 @@ impl Samples {
         })
     }
 
-    pub(crate) fn pixels(&self) -> impl Iterator<Item = &[u8]> {
-        self.values.chunks_exact(self.components)
+    pub(crate) fn pixels(&self) -> impl IndexedParallelIterator<Item = &[u8]> {
+        let pixels = self.values.par_chunks_exact(self.components);
+        pixels.with_min_len(PIXELS_TOGETHER)
     }
 
     /// A raster with what `value` makes of each pixel.
-    pub(crate) fn map(&self, value: impl FnMut(&[u8]) -> u8) -> Option<Raster<1>> {
+    pub(crate) fn map(&self, value: impl Fn(&[u8]) -> u8 + Sync + Send) -> Option<Raster<1>> {
         Raster::new(self.width, self.height, self.pixels().map(value).collect())
     }
 
@@ -81,29 +98,32 @@ impl Samples {
             _ => {}
         }
         let tables: Vec<Vec<f32>> = decode.iter().map(|range| self.table(*range)).collect();
-        let color = |numbers: &mut dyn Iterator<Item = f32>| {
-            let parts: Vec<f32> = numbers.collect();
-            space.rgb(&parts).map(|rgb| rgb.map(to_byte))
-        };
+        let color = |parts: &[f32]| space.rgb(parts).map(|rgb| rgb.map(to_byte));
         if let [table] = &tables[..] {
-            let colors = table
-                .iter()
-                .map(|number| color(&mut std::iter::once(*number)));
+            let colors = table.iter().map(|number| color(&[*number]));
             return self.look_up(&colors.collect::<Option<Vec<_>>>()?);
         }
-        let mut bytes = Vec::with_capacity(width * height * 3);
-        // Neighbors often have the same color.
-        let mut last: (&[u8], [u8; 3]) = (&[], [0; 3]);
-        for pixel in self.pixels() {
-            if pixel != last.0 {
-                let mut numbers = pixel
-                    .iter()
-                    .zip(&tables)
-                    .map(|(i, table)| table[usize::from(*i)]);
-                last = (pixel, color(&mut numbers)?);
+        let paint = |(samples, bytes): (&[u8], &mut [u8])| {
+            // Neighbors often have the same color.
+            let mut last: (&[u8], [u8; 3]) = (&[], [0; 3]);
+            let mut parts = Vec::new();
+            let pixels = samples.chunks_exact(self.components);
+            for (pixel, bytes) in pixels.zip(bytes.as_chunks_mut().0) {
+                if pixel != last.0 {
+                    let numbers = pixel.iter().zip(&tables);
+                    parts.clear();
+                    parts.extend(numbers.map(|(i, table)| table[usize::from(*i)]));
+                    last = (pixel, color(&parts)?);
+                }
+                *bytes = last.1;
             }
-            bytes.extend_from_slice(&last.1);
-        }
+            Some(())
+        };
+        let mut bytes = vec![0; width * height * 3];
+        self.values
+            .par_chunks(PIXELS_TOGETHER * self.components)
+            .zip(bytes.par_chunks_mut(PIXELS_TOGETHER * 3))
+            .try_for_each(paint)?;
         Raster::new(width, height, bytes).map(Colors::Rgb)
     }
 
@@ -124,8 +144,12 @@ impl Samples {
                 .map(|pixel| colors[usize::from(pixel[0])][0])
                 .map(Colors::Gray);
         }
-        let bytes = self.values.iter().flat_map(|i| colors[usize::from(*i)]);
-        Raster::new(self.width, self.height, bytes.collect()).map(Colors::Rgb)
+        let mut bytes = vec![[0; 3]; self.values.len()];
+        let pixels = bytes.par_iter_mut().zip(&self.values);
+        pixels
+            .with_min_len(PIXELS_TOGETHER)
+            .for_each(|(color, i)| *color = colors[usize::from(*i)]);
+        Raster::new(self.width, self.height, bytes.into_flattened()).map(Colors::Rgb)
     }
 }
 

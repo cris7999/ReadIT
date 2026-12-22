@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,7 +24,8 @@ miniz_oxide = "0.9.1"
 # without its default features, which only save 4 ms in a scanned page.
 hayro-ccitt = "0.6.0"
 hayro-jbig2 = "0.5.0"
-hayro-jpeg2000 = "0.6.0"
+# With threads: see vendor/README.md.
+hayro-jpeg2000 = { path = "vendor/hayro-jpeg2000" }
 zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
 # Decodes LZWDecode streams; forbids unsafe code.
 weezl = "0.2.1"

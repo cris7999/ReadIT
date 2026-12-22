@@ -10,6 +10,8 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace as JpegSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
+use rayon::prelude::*;
+
 use crate::dict::{entry, number};
 use crate::image::samples::Samples;
 use crate::picture::Raster;
@@ -122,6 +124,7 @@ impl Decoder for Jpeg2000 {
         let length = width.checked_mul(height)?.checked_mul(colors + 1)?;
         (length <= limit).then_some(())?;
         let mut context = hayro_jpeg2000::DecoderContext::default();
+        context.set_workers(rayon::current_num_threads());
         let decoded = image.decode(&mut context).ok()?;
         if self.is_palette {
             let numbers = decoded.components().first()?;
@@ -163,7 +166,7 @@ fn numbers_of_colors(
 /// Takes the last component of each pixel as its opacity.
 fn split_alpha(samples: &Samples) -> Decoded {
     let colors = samples.components - 1;
-    let values = samples.pixels().flat_map(|pixel| &pixel[..colors]);
+    let values = samples.pixels().flat_map_iter(|pixel| &pixel[..colors]);
     Decoded {
         alpha: samples.map(|pixel| pixel[colors]),
         samples: Samples {
