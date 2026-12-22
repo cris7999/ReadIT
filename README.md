@@ -3,9 +3,9 @@
 Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
-> Estado: **M5 — hecho**. La ventana abre un PDF, se desplaza por sus páginas y
-> hace zoom, y muestra el texto y las imágenes. Lo siguiente es M6, el
-> rendimiento.
+> Estado: **M5 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
+> y se maneja con el teclado o con el ratón, con miniaturas y pantalla completa.
+> Lo siguiente es M6, el rendimiento.
 
 ## Arquitectura
 
@@ -40,8 +40,8 @@ detrás de interfaces que permiten sustituirlos.
   (tintas planas, funciones de transferencia, perfiles ICC). Hoy `readit render` avisa de
   lo que falta en cada página.
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
-- **Zoom muy alto:** a partir de 8192 píxeles por lado la página se estira en vez
-  de dibujarse de nuevo; los mosaicos llegan en M6.
+- **Ventana:** índice del documento, enlaces, y recordar la página donde se dejó
+  cada archivo.
 - **Páginas trampa:** hay topes de trabajo y de memoria, pero una hecha a propósito
   con millones de letras o líneas aún puede tardar unos 25 s y ocupar 1,2 GB (M6).
 - **Filtros:** Brotli.
@@ -77,12 +77,16 @@ cargo run --release -p readit-app -- documento.pdf
 
 | Para… | |
 |---|---|
-| Abrir un archivo | Botón «Abrir…», Ctrl+O o arrastrarlo a la ventana |
+| Abrir un archivo | Botón de la carpeta, Ctrl+O o arrastrarlo a la ventana |
+| Pasar de página | Flechas derecha e izquierda |
+| Ir a una página | Ctrl+G y su número, o F4 y elegir su miniatura |
+| Moverse | Rueda, arrastrar, flechas arriba y abajo, Espacio, Av Pág / Re Pág, Inicio / Fin |
 | Zoom | Ctrl + rueda, Ctrl + `+` / `-` |
-| Ajustar al ancho | Ctrl + 0 |
-| Moverse | Rueda, Av Pág / Re Pág, Inicio / Fin, o escribir el número de página |
+| Página entera, tamaño real, ajustar al ancho | Ctrl+0, Ctrl+1, Ctrl+2 |
+| Pantalla completa | F11 o F; Esc para salir |
+| Ver todas las teclas | F1 |
 
-En Linux, el botón «Abrir…» necesita `xdg-desktop-portal` o `zenity`; WSL no
+Es clara u oscura según el sistema. En Linux, abrir archivos desde la ventana necesita `xdg-desktop-portal` o `zenity`; WSL no
 suele traerlos, pero se puede pasar el archivo como argumento.
 
 La terminal:

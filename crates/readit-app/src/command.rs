@@ -57,10 +57,10 @@ const KEYS: [(Modifiers, Key, Command); 25] = [
     (Modifiers::NONE, Key::Escape, Command::Leave),
 ];
 
-/// What the help says.
+/// What the help says. The font of the window has no arrows.
 pub const HELP: [(&str, &str); 13] = [
-    ("→  ←", "Página siguiente y anterior"),
-    ("↓  ↑", "Bajar y subir un poco"),
+    ("Derecha  Izquierda", "Página siguiente y anterior"),
+    ("Abajo  Arriba", "Bajar y subir un poco"),
     ("Espacio  Mayús+Espacio", "Bajar y subir una pantalla"),
     ("Inicio  Fin", "Principio y final del documento"),
     ("Ctrl+G", "Ir a una página"),

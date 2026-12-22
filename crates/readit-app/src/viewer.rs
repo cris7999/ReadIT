@@ -17,8 +17,8 @@ use crate::theme::BAR;
 use crate::worker::{Event, Worker};
 
 /// The width of the controls in the middle of the bar.
-const MIDDLE: f32 = 292.0;
-const PAGE_FIELD: f32 = 44.0;
+const MIDDLE: f32 = 316.0;
+const PAGE_FIELD: f32 = 56.0;
 
 #[derive(Default)]
 pub struct Viewer {
@@ -236,7 +236,7 @@ impl Viewer {
                 control(
                     ui,
                     Icon::Previous,
-                    "Página anterior (←)",
+                    "Página anterior (flecha izquierda)",
                     false,
                     Command::PreviousPage,
                 );
@@ -244,7 +244,7 @@ impl Viewer {
                 control(
                     ui,
                     Icon::Next,
-                    "Página siguiente (→)",
+                    "Página siguiente (flecha derecha)",
                     false,
                     Command::NextPage,
                 );
@@ -314,9 +314,10 @@ impl Viewer {
     }
 
     fn show_help(&mut self, ctx: &Context) {
-        let help = Modal::new(Id::unique("help")).show(ctx, |ui| {
+        let help = Modal::new(Id::unique("help"));
+        let frame = Frame::popup(&ctx.global_style()).inner_margin(Margin::same(22));
+        let help = help.frame(frame).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.add_space(4.0);
             ui.label(RichText::new("Teclas").size(17.0).strong());
             ui.add_space(8.0);
             let grid = Grid::new("keys").num_columns(2).spacing([24.0, 9.0]);
@@ -327,7 +328,6 @@ impl Viewer {
                     ui.end_row();
                 }
             });
-            ui.add_space(4.0);
         });
         if help.should_close() {
             self.shows_help = false;
@@ -369,8 +369,8 @@ impl PageField {
         }
         *self = if response.lost_focus() {
             let is_accepted = ui.input(|input| input.key_pressed(Key::Enter));
-            if let (true, Ok(page)) = (is_accepted, text.trim().parse::<usize>()) {
-                file.go_to_page(page.clamp(1, count.max(1)) - 1);
+            if let Some(page) = written_page(&text, count).filter(|_| is_accepted) {
+                file.go_to_page(page);
             }
             PageField::Idle
         } else if is_called || response.has_focus() {
@@ -380,6 +380,12 @@ impl PageField {
         };
         ui.add(egui::Label::new(format!("/ {count}")).selectable(false));
     }
+}
+
+/// The page whose number is `text`, or the nearest one there is.
+fn written_page(text: &str, count: usize) -> Option<usize> {
+    let number: usize = text.trim().parse().ok()?;
+    Some(number.clamp(1, count.max(1)) - 1)
 }
 
 /// Asks for a file in another thread, so that the window keeps drawing.
@@ -765,6 +771,19 @@ mod tests {
         window.press(NONE, Key::F1);
         window.frame(Vec::new());
         assert!(!window.text().contains("Página siguiente"));
+    }
+
+    #[test]
+    fn the_font_has_every_letter_of_the_help() {
+        let window = Window::drawn(&TestFile::with_pages(1));
+        for (keys, action) in HELP {
+            for text in [keys, action] {
+                let has_all = window
+                    .ctx
+                    .fonts_mut(|fonts| fonts.has_glyphs(&FontId::default(), text));
+                assert!(has_all, "{text}");
+            }
+        }
     }
 
     #[test]

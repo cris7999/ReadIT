@@ -79,4 +79,5 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Stencil** | Imagen de un bit que dice dónde pintar con el color actual (`/ImageMask`). |
 | **Palette** | Lista numerada de colores (`Indexed`); cada píxel guarda solo el número. |
 | **Rasterizer** | Componente que convierte la display list en píxeles. En ReadIT está detrás de un *trait*. |
-| **Tile** | Fragmento rectangular de una página rasterizada que se sube a la GPU como textura. |
+| **Wish** | Un dibujo que la ventana necesita: página, escala y parte (entera, detalle o miniatura). |
+| **Detail** | Con mucho zoom, el trozo de la página que se ve, dibujado aparte para que sea nítido. |

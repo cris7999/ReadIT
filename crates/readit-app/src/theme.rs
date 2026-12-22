@@ -77,6 +77,8 @@ fn set(style: &mut Style, mut visuals: Visuals, palette: &Palette) {
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.extreme_bg_color = palette.canvas;
     style.visuals = visuals;
+    // It would darken the edges of the pages.
+    style.spacing.scroll.fade.strength = 0.0;
     style.spacing.item_spacing = Vec2::new(4.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
 }
