@@ -9,7 +9,7 @@ use readit_core::signature::Signer;
 use sha2::{Digest, Sha256};
 use x509_cert::spki::DecodePublicKey;
 
-use crate::{Identity, Problem};
+use crate::{Certificate, Identity, Problem};
 
 const PASSWORD: &str = "clave ñ";
 const FILES: [(&str, &[u8]); 4] = [
@@ -97,4 +97,20 @@ fn what_does_not_open_says_why() {
         let problem = Identity::from_file(&bytes[..99], PASSWORD).expect_err(name);
         assert_eq!(problem, Problem::Broken, "{name}");
     }
+}
+
+#[test]
+fn the_certificate_of_an_authority_is_not_to_sign_documents() {
+    let identity = Identity::from_file(FILES[0].1, PASSWORD).expect("good");
+    for authority in &identity.certificate().chain()[1..] {
+        let authority = Certificate::new(authority.clone(), Vec::new()).expect("good");
+        assert!(!authority.is_for_documents(), "{}", authority.name());
+    }
+}
+
+#[test]
+fn only_the_name_of_an_identity_goes_to_logs() {
+    let identity = Identity::from_file(FILES[0].1, PASSWORD).expect("good");
+    let expected = r#"Identity { name: "PEÑA PÉREZ ANA - 00000000T", .. }"#;
+    assert_eq!(format!("{identity:?}"), expected);
 }
