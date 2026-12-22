@@ -189,6 +189,43 @@ impl Decryptor {
     }
 }
 
+/// To add things to a file that is already encrypted.
+impl Decryptor {
+    /// The object `id` as it has to be in the file, which
+    /// [`Decryptor::read`] undoes.
+    pub(crate) fn write(&self, id: ObjectId, value: IndirectValue) -> Result<IndirectValue> {
+        let seal = |object| try_map_strings(object, &|bytes| self.encrypt(self.strings, id, bytes));
+        Ok(match value {
+            IndirectValue::Object(object) => IndirectValue::Object(seal(object)?),
+            IndirectValue::Stream(Stream { dict, data }) => {
+                let Object::Dictionary(dict) = seal(Object::Dictionary(dict))? else {
+                    return Err(invalid());
+                };
+                let data = self.encrypt(self.streams, id, &data)?;
+                IndirectValue::Stream(Stream { dict, data })
+            }
+        })
+    }
+
+    fn encrypt(&self, method: Method, id: ObjectId, data: &[u8]) -> Result<Vec<u8>> {
+        let Some(file_key) = self.key.as_deref() else {
+            return Ok(data.to_vec());
+        };
+        Ok(match method {
+            // The same undoes it.
+            Method::Clear | Method::Rc4 => self.decrypt(method, id, data),
+            Method::Aes128 => {
+                let (key, _) = object_key(file_key, id, b"sAlT");
+                AesKey::Short(key).seal(random()?, data)
+            }
+            Method::Aes256 => {
+                let key = file_key.try_into().map_err(|_| invalid())?;
+                AesKey::Long(key).seal(random()?, data)
+            }
+        })
+    }
+}
+
 /// The key of an object in old files, and how many bytes of it count.
 fn object_key(file_key: &[u8], id: ObjectId, salt: &[u8]) -> ([u8; 16], usize) {
     let number = &id.number.to_le_bytes()[..3];
@@ -220,21 +257,8 @@ impl Encryptor {
         })
     }
 
-    pub(crate) fn random<const N: usize>(&self) -> Result<[u8; N]> {
-        random()
-    }
-
     pub(crate) fn object(&self, object: Object) -> Result<Object> {
-        let failure = Cell::new(None);
-        let seal = |bytes: &[u8]| {
-            let sealed = self.seal(bytes);
-            sealed.unwrap_or_else(|error| {
-                failure.set(Some(error));
-                Vec::new()
-            })
-        };
-        let object = object.map_strings(&seal);
-        failure.take().map_or(Ok(object), Err)
+        try_map_strings(object, &|bytes| self.seal(bytes))
     }
 
     pub(crate) fn stream(&self, Stream { dict, data }: Stream) -> Result<Stream> {
@@ -306,8 +330,21 @@ impl Encryptor {
     }
 }
 
+/// `object` with other bytes in its strings, unless one fails.
+fn try_map_strings(object: Object, change: &dyn Fn(&[u8]) -> Result<Vec<u8>>) -> Result<Object> {
+    let failure = Cell::new(None);
+    let change = |bytes: &[u8]| {
+        change(bytes).unwrap_or_else(|error| {
+            failure.set(Some(error));
+            Vec::new()
+        })
+    };
+    let object = object.map_strings(&change);
+    failure.take().map_or(Ok(object), Err)
+}
+
 /// Random bytes, as good for keys as the system has.
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| Error::new(0, ErrorKind::NoRandomness))?;
     Ok(bytes)

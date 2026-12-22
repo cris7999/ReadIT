@@ -42,6 +42,7 @@ pub struct Document {
     object_streams: ObjectStreams,
     /// Only of encrypted files.
     decryptor: Option<Decryptor>,
+    is_rebuilt: bool,
 }
 
 /// Whether the length of a stream may be inside an object stream.
@@ -77,6 +78,7 @@ impl Document {
             rebuilt: OnceLock::new(),
             object_streams: ObjectStreams::new(filter::MAX_DECODED),
             decryptor: None,
+            is_rebuilt: false,
         };
         let error = error.or(match doc.unlock(password) {
             // The table may be right where it leads to the encryption.
@@ -121,6 +123,7 @@ impl Document {
             }
         }
         let works = self.has_page_tree();
+        self.is_rebuilt = works;
         if !works {
             self.xref = original;
             self.object_streams = ObjectStreams::new(filter::MAX_DECODED);
@@ -131,6 +134,20 @@ impl Document {
     /// Whether something encrypted cannot be read: only what is attached.
     pub(crate) fn is_partial(&self) -> bool {
         self.decryptor.as_ref().is_some_and(Decryptor::is_partial)
+    }
+
+    pub(crate) fn decryptor(&self) -> Option<&Decryptor> {
+        self.decryptor.as_ref()
+    }
+
+    /// Whether the table of the file was broken, and this is another one.
+    pub(crate) fn is_rebuilt(&self) -> bool {
+        self.is_rebuilt
+    }
+
+    /// The whole file.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub(crate) fn xref(&self) -> &Xref {

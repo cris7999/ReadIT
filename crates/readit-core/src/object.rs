@@ -41,6 +41,16 @@ impl From<&str> for Name {
 pub struct PdfString(Vec<u8>);
 
 impl PdfString {
+    /// A string for people, in plain ASCII if it is enough and in UTF-16 if
+    /// not.
+    pub fn from_text(text: &str) -> Self {
+        if text.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+            return Self::new(text);
+        }
+        let units = [0xFEFF].into_iter().chain(text.encode_utf16());
+        Self(units.flat_map(u16::to_be_bytes).collect())
+    }
+
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self(bytes.into())
     }

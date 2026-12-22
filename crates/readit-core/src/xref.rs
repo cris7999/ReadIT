@@ -130,7 +130,7 @@ impl Chain<'_> {
 }
 
 /// The offset written after the last `startxref` keyword of the file.
-fn start_xref(bytes: &[u8]) -> Result<usize> {
+pub(crate) fn start_xref(bytes: &[u8]) -> Result<usize> {
     const KEYWORD: &[u8] = b"startxref";
     let missing = || Error::new(bytes.len(), ErrorKind::MissingStartXref);
     let keyword = bytes
@@ -142,6 +142,12 @@ fn start_xref(bytes: &[u8]) -> Result<usize> {
         Ok(Some(Token::Integer(n))) => usize::try_from(n).map_err(|_| missing()),
         _ => Err(missing()),
     }
+}
+
+/// Whether there is a classic table at `offset`, and not a stream.
+pub(crate) fn is_table(bytes: &[u8], offset: usize) -> bool {
+    let token = Lexer::new(bytes, offset).next_token();
+    matches!(token, Ok(Some(Token::Keyword(b"xref"))))
 }
 
 /// One `xref ... trailer << >>` section, as written in the file.

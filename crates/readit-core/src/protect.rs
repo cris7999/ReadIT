@@ -7,16 +7,12 @@
 use crate::document::Document;
 use crate::encryption::{Encryptor, Password};
 use crate::error::{Error, ErrorKind, Result};
-use crate::object::{Dictionary, IndirectValue, Name, Object, ObjectId, PdfString, Stream};
-use crate::write::{write_dictionary, write_object};
+use crate::file_writer::{FileWriter, Row, compressed, dictionary, identifiers, integer, name};
+use crate::object::{Dictionary, IndirectValue, Name, Object, ObjectId, Stream};
+use crate::write::write_object;
 
 /// Most objects in an object stream: to read one, all are decoded.
 const MOST_PACKED: usize = 200;
-/// How much to compress what is not compressed yet, from 0 to 10.
-const COMPRESSION: u8 = 6;
-/// The bytes of each part of a row of the table: its kind, an offset or the
-/// number of an object stream, and the place in it.
-const WIDTHS: [usize; 3] = [1, 5, 2];
 
 impl Document {
     /// The document encrypted with `password`, as another file. An object
@@ -26,12 +22,9 @@ impl Document {
             return Err(Error::new(0, ErrorKind::PasswordNeeded));
         }
         let ids = self.object_ids();
-        let first_new = ids.last().map_or(1, |id| id.number.saturating_add(1));
         let mut writer = Writer {
-            out: self.header(),
+            file: FileWriter::new(self.header(), self),
             encryptor: Encryptor::new(password)?,
-            next_number: first_new,
-            rows: Vec::new(),
             packed: Vec::new(),
         };
         let trailer = self.trailer();
@@ -90,59 +83,14 @@ fn with_extension(mut catalog: Dictionary) -> Dictionary {
     catalog
 }
 
-fn dictionary<const N: usize>(entries: [(&str, Object); N]) -> Dictionary {
-    let mut dict = Dictionary::new();
-    for (key, value) in entries {
-        dict.insert(Name::from(key), value);
-    }
-    dict
-}
-
-fn name(text: &str) -> Object {
-    Object::Name(Name::from(text))
-}
-
-fn integer(value: usize) -> Object {
-    Object::Integer(i64::try_from(value).unwrap_or(i64::MAX))
-}
-
 struct Writer {
-    out: Vec<u8>,
+    file: FileWriter,
     encryptor: Encryptor,
-    /// For the objects that the document did not have.
-    next_number: u32,
-    /// The table: the number of each object and where it is.
-    rows: Vec<(u32, Row)>,
     /// What waits to go in an object stream.
     packed: Vec<(u32, Object)>,
 }
 
-#[derive(Clone, Copy)]
-enum Row {
-    Offset { offset: usize, generation: u16 },
-    Packed { stream: u32, index: usize },
-}
-
-impl Row {
-    fn write(self, out: &mut Vec<u8>) {
-        let (kind, second, third) = match self {
-            Row::Offset { offset, generation } => (1, offset as u64, u64::from(generation)),
-            Row::Packed { stream, index } => (2, u64::from(stream), index as u64),
-        };
-        for (value, width) in [kind, second, third].into_iter().zip(WIDTHS) {
-            out.extend_from_slice(&value.to_be_bytes()[8 - width..]);
-        }
-    }
-}
-
 impl Writer {
-    fn new_id(&mut self) -> Result<ObjectId> {
-        let id = ObjectId::new(self.next_number, 0);
-        let next = self.next_number.checked_add(1);
-        self.next_number = next.ok_or(Error::new(0, ErrorKind::InvalidXref))?;
-        Ok(id)
-    }
-
     /// Writes something of the document.
     fn add(&mut self, id: ObjectId, value: IndirectValue) -> Result<()> {
         match value {
@@ -159,41 +107,16 @@ impl Writer {
         }
     }
 
-    /// Writes an object that is not in an object stream; `write` adds what
-    /// it has.
-    fn indirect(&mut self, id: ObjectId, write: impl FnOnce(&mut Vec<u8>)) {
-        let row = Row::Offset {
-            offset: self.out.len(),
-            generation: id.generation,
-        };
-        self.rows.push((id.number, row));
-        self.out
-            .extend_from_slice(format!("{} {} obj\n", id.number, id.generation).as_bytes());
-        write(&mut self.out);
-        self.out.extend_from_slice(b"\nendobj\n");
-    }
-
+    /// Writes an object that is not in an object stream.
     fn direct(&mut self, id: ObjectId, object: Object) -> Result<()> {
         let object = self.encryptor.object(object)?;
-        self.indirect(id, |out| write_object(out, &object));
+        self.file.indirect(id, |out| write_object(out, &object));
         Ok(())
     }
 
     fn stream(&mut self, id: ObjectId, stream: Stream) -> Result<()> {
-        let stream = self.encryptor.stream(stream)?;
-        self.clear_stream(id, stream);
+        self.file.stream(id, self.encryptor.stream(stream)?);
         Ok(())
-    }
-
-    /// Writes a stream as it is.
-    fn clear_stream(&mut self, id: ObjectId, Stream { mut dict, data }: Stream) {
-        dict.insert(Name::from("Length"), integer(data.len()));
-        self.indirect(id, |out| {
-            write_dictionary(out, &dict);
-            out.extend_from_slice(b"\nstream\n");
-            out.extend_from_slice(&data);
-            out.extend_from_slice(b"\nendstream");
-        });
     }
 
     /// Leaves an object for the next object stream.
@@ -209,7 +132,7 @@ impl Writer {
         if self.packed.is_empty() {
             return Ok(());
         }
-        let id = self.new_id()?;
+        let id = self.file.new_id()?;
         let (mut header, mut body) = (Vec::new(), Vec::new());
         let packed = std::mem::take(&mut self.packed);
         for (index, (number, object)) in packed.iter().enumerate() {
@@ -217,7 +140,7 @@ impl Writer {
             write_object(&mut body, object);
             body.push(b'\n');
             let stream = id.number;
-            self.rows.push((*number, Row::Packed { stream, index }));
+            self.file.add_row(*number, Row::Packed { stream, index });
         }
         let dict = dictionary([
             ("Type", name("ObjStm")),
@@ -233,32 +156,21 @@ impl Writer {
         self.write_packed()?;
         let trailer = doc.trailer();
         let info = self.info(trailer.get("Info"))?;
-        let encryption = self.new_id()?;
+        let encryption = self.file.new_id()?;
         let dict = Object::Dictionary(self.encryptor.dictionary()?);
-        self.indirect(encryption, |out| write_object(out, &dict));
-        let id = self.new_id()?;
-        let start = self.out.len();
-        self.rows.push((
-            id.number,
-            Row::Offset {
-                offset: start,
-                generation: 0,
-            },
-        ));
-        let mut dict = self.table(doc)?;
-        dict.insert(Name::from("Encrypt"), Object::Reference(encryption));
+        self.file
+            .indirect(encryption, |out| write_object(out, &dict));
+        let mut dict = dictionary([
+            ("Encrypt", Object::Reference(encryption)),
+            ("ID", identifiers(doc)?),
+        ]);
         if let Some(info) = info {
             dict.insert(Name::from("Info"), info);
         }
         if let Some(root) = trailer.get("Root") {
             dict.insert(Name::from("Root"), root.clone());
         }
-        let mut data = Vec::new();
-        self.rows.iter().for_each(|(_, row)| row.write(&mut data));
-        self.clear_stream(id, compressed(dict, &data));
-        self.out
-            .extend_from_slice(format!("startxref\n{start}\n%%EOF\n").as_bytes());
-        Ok(self.out)
+        self.file.end_with_stream(dict)
     }
 
     /// What the trailer says of the metadata: where they are.
@@ -267,50 +179,16 @@ impl Writer {
             return Ok(info.cloned());
         };
         // In the trailer they would not be encrypted.
-        let id = self.new_id()?;
+        let id = self.file.new_id()?;
         self.direct(id, info.clone())?;
         Ok(Some(Object::Reference(id)))
     }
-
-    /// The dictionary of the table, which gets sorted.
-    fn table(&mut self, doc: &Document) -> Result<Dictionary> {
-        // Object 0 never exists.
-        self.rows.sort_unstable_by_key(|(number, _)| *number);
-        let mut runs: Vec<(u32, usize)> = Vec::new();
-        for (number, _) in &self.rows {
-            match runs.last_mut() {
-                Some((first, count)) if *first as usize + *count == *number as usize => *count += 1,
-                _ => runs.push((*number, 1)),
-            }
-        }
-        let index = runs
-            .into_iter()
-            .flat_map(|(first, count)| [Object::Integer(first.into()), integer(count)]);
-        let old_id = match doc.trailer().get("ID").map(|id| doc.resolve(id)) {
-            Some(Ok(Object::Array(parts))) => parts.into_iter().next(),
-            _ => None,
-        };
-        let new_id = Object::String(PdfString::new(self.encryptor.random::<16>()?.to_vec()));
-        let old_id = old_id.unwrap_or_else(|| new_id.clone());
-        Ok(dictionary([
-            ("Type", name("XRef")),
-            ("Size", Object::Integer(self.next_number.into())),
-            ("W", Object::Array(WIDTHS.map(integer).to_vec())),
-            ("Index", Object::Array(index.collect())),
-            ("ID", Object::Array(vec![old_id, new_id])),
-        ]))
-    }
-}
-
-fn compressed(mut dict: Dictionary, data: &[u8]) -> Stream {
-    dict.insert(Name::from("Filter"), name("FlateDecode"));
-    let data = miniz_oxide::deflate::compress_to_vec_zlib(data, COMPRESSION);
-    Stream { dict, data }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object::PdfString;
     use crate::parser::{parse_indirect, parse_object};
     use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, update};
     use crate::xref::{XrefEntry, load_xref};

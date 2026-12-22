@@ -9,10 +9,13 @@ pub mod content;
 pub mod document;
 mod encryption;
 pub mod error;
+mod file_writer;
 mod filter;
 pub mod image;
 mod lexer;
 pub mod lookup;
+pub mod mark;
+pub mod moment;
 pub mod navigation;
 pub mod object;
 mod object_stream;
@@ -22,10 +25,12 @@ pub mod parser;
 mod protect;
 mod rebuild;
 mod run_length;
+pub mod signature;
 /// Builders of small valid PDFs for tests, also for other crates' tests.
 #[cfg(any(test, feature = "test-pdf"))]
 pub mod test_pdf;
 mod text;
+mod update;
 mod write;
 mod xref;
 
