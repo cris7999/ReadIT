@@ -2,3 +2,15 @@
 //!
 //! Content streams become a display list; a rasterizer behind a trait turns
 //! the display list into pixels, so the backend can be swapped.
+
+mod color;
+mod dict;
+pub mod display_list;
+pub mod geometry;
+mod interpreter;
+pub mod rasterizer;
+mod resources;
+mod state;
+pub mod vello;
+
+pub use interpreter::display_list;

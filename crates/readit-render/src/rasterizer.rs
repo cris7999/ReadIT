@@ -1,0 +1,86 @@
+//! The interface every rasterizer implements, so that they can be swapped.
+
+use std::fmt;
+
+use crate::display_list::DisplayList;
+
+/// Turns display lists into pixels.
+pub trait Rasterizer {
+    /// Draws the whole page on white, with `scale` pixels per point.
+    fn render(&mut self, list: &DisplayList, scale: f64) -> Result<Image, ImageTooLarge>;
+}
+
+/// Opaque pixels, row by row from the top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: u16,
+    pub height: u16,
+    /// Red, green, blue and alpha, one byte each.
+    pub rgba: Vec<u8>,
+}
+
+/// The image would not fit in memory, or its scale is not a positive number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTooLarge;
+
+impl fmt::Display for ImageTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the image would be too large")
+    }
+}
+
+impl std::error::Error for ImageTooLarge {}
+
+/// Most pixels of an image: 400 MB.
+const MAX_PIXELS: f64 = 100e6;
+
+/// The size in pixels of a page of `width` × `height` points: at least one
+/// pixel, and never less than the page.
+pub fn image_size(width: f64, height: f64, scale: f64) -> Result<(u16, u16), ImageTooLarge> {
+    // The margin keeps rounding errors from adding a row.
+    let pixels = |points: f64| (points * scale - 1e-6).ceil().max(1.0);
+    let (width, height) = (pixels(width), pixels(height));
+    let max_side = f64::from(u16::MAX);
+    let fits = scale > 0.0
+        && scale.is_finite()
+        && width <= max_side
+        && height <= max_side
+        && width * height <= MAX_PIXELS;
+    if fits {
+        Ok((width as u16, height as u16))
+    } else {
+        Err(ImageTooLarge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_image_covers_the_page() {
+        assert_eq!(image_size(612.0, 792.0, 1.0), Ok((612, 792)));
+        assert_eq!(image_size(612.0, 792.0, 150.0 / 72.0), Ok((1275, 1650)));
+        assert_eq!(image_size(10.2, 10.0, 1.0), Ok((11, 10)));
+        assert_eq!(image_size(0.0, 0.1, 1.0), Ok((1, 1)));
+        assert_eq!(image_size(65535.0, 1.0, 1.0), Ok((65535, 1)));
+        assert_eq!(image_size(10_000.0, 10_000.0, 1.0), Ok((10_000, 10_000)));
+    }
+
+    #[test]
+    fn images_that_cannot_be_made_are_rejected() {
+        for (width, height, scale) in [
+            (65536.0, 1.0, 1.0),
+            (1.0, 65536.0, 1.0),
+            (10_001.0, 10_000.0, 1.0),
+            (10.0, 10.0, 0.0),
+            (10.0, 10.0, -1.0),
+            (10.0, 10.0, f64::NAN),
+            (0.0, 0.0, f64::INFINITY),
+        ] {
+            let size = image_size(width, height, scale);
+            assert_eq!(size, Err(ImageTooLarge), "{width} {height} {scale}");
+        }
+        assert!(!ImageTooLarge.to_string().is_empty());
+    }
+}

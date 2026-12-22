@@ -1,0 +1,139 @@
+//! What a page draws, in order, independent of resolution and backend.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use crate::geometry::{Matrix, Path};
+
+/// The drawing of one page. Coordinates are points, with the origin at the
+/// top left corner of the page as shown and `y` growing downwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayList {
+    pub width: f64,
+    pub height: f64,
+    pub items: Vec<Item>,
+    /// What the page has and ReadIT cannot draw yet.
+    pub skipped: BTreeSet<Skipped>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Fill {
+        shape: Shape,
+        rule: FillRule,
+        color: Color,
+    },
+    Stroke {
+        shape: Shape,
+        style: Arc<StrokeStyle>,
+        color: Color,
+    },
+    /// Until the matching [`Item::Unclip`], only what falls inside `shape`
+    /// and every other open clip is drawn. Clips are always balanced.
+    Clip {
+        shape: Shape,
+        rule: FillRule,
+    },
+    Unclip,
+    /// Until the matching [`Item::EndGroup`], items are drawn apart and then
+    /// put on the page together with this opacity. Groups are balanced, also
+    /// with clips.
+    Group {
+        alpha: f32,
+    },
+    EndGroup,
+}
+
+/// A path in its own coordinates and how they map to the page. They are kept
+/// apart because the matrix also deforms the line of a stroke.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape {
+    pub path: Arc<Path>,
+    pub transform: Matrix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// An sRGB color and its opacity, each from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrokeStyle {
+    /// In the coordinates of the path; 0 is the thinnest line possible.
+    pub width: f64,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f64,
+    /// Lengths of dashes and gaps, by turns; empty for a solid line. Never
+    /// negative nor all zero.
+    pub dashes: Vec<f64>,
+    pub dash_phase: f64,
+}
+
+impl Default for StrokeStyle {
+    fn default() -> Self {
+        Self {
+            width: 1.0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter_limit: 10.0,
+            dashes: Vec::new(),
+            dash_phase: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// Something of a page that is missing or only approximate in its drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Skipped {
+    Text,
+    Images,
+    Shadings,
+    Patterns,
+    /// Color spaces shown with approximate colors.
+    Colors,
+    BlendModes,
+    SoftMasks,
+    /// The page draws more than the limit; the rest is missing.
+    Rest,
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Skipped::Text => "text",
+            Skipped::Images => "images",
+            Skipped::Shadings => "shadings",
+            Skipped::Patterns => "patterns",
+            Skipped::Colors => "exact colors",
+            Skipped::BlendModes => "blend modes",
+            Skipped::SoftMasks => "soft masks",
+            Skipped::Rest => "the rest of a page that is too complex",
+        })
+    }
+}

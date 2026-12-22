@@ -9,3 +9,10 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+readit-core = { path = "../readit-core" }
+vello_cpu.workspace = true
+
+[dev-dependencies]
+readit-core = { path = "../readit-core", features = ["test-pdf"] }

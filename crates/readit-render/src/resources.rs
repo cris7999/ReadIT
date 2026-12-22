@@ -1,0 +1,116 @@
+//! The resources a content stream names (ISO 32000-2 §7.8.3), and the
+//! external objects among them.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use readit_core::document::Document;
+use readit_core::object::{Dictionary, Name, Object, ObjectId, Stream};
+use readit_core::page::Rect;
+
+use crate::color::ColorSpace;
+use crate::dict::{entry, number_array, sub_dictionary};
+use crate::geometry::Matrix;
+
+/// Read once, before the content that uses them.
+#[derive(Debug)]
+pub(crate) struct Resources {
+    pub(crate) color_spaces: HashMap<Name, ColorSpace>,
+    pub(crate) states: HashMap<Name, Dictionary>,
+    pub(crate) xobjects: HashMap<Name, ObjectId>,
+}
+
+impl Resources {
+    pub(crate) fn read(doc: &Document, resources: &Dictionary) -> Self {
+        let color_space = |object: &Object| Some(ColorSpace::read(doc, object));
+        let state = |object: &Object| match doc.resolve(object) {
+            Ok(Object::Dictionary(state)) => Some(state),
+            _ => None,
+        };
+        let xobject = |object: &Object| match object {
+            Object::Reference(id) => Some(*id),
+            _ => None,
+        };
+        let category = |key| sub_dictionary(doc, resources, key);
+        Self {
+            color_spaces: named(&category("ColorSpace"), color_space),
+            states: named(&category("ExtGState"), state),
+            xobjects: named(&category("XObject"), xobject),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.color_spaces.len() + self.states.len() + self.xobjects.len()
+    }
+
+    /// The color space called `name`, by the page or by the format.
+    pub(crate) fn color_space(&self, name: &Name) -> ColorSpace {
+        self.color_spaces
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| ColorSpace::named(name.as_bytes()))
+    }
+}
+
+fn named<T>(category: &Dictionary, read: impl Fn(&Object) -> Option<T>) -> HashMap<Name, T> {
+    category
+        .iter()
+        .filter_map(|(name, object)| Some((name.clone(), read(object)?)))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum XObject {
+    Form(Rc<Form>),
+    Image,
+    /// Missing, broken or of an unknown kind: draws nothing.
+    Nothing,
+}
+
+/// A piece of content drawn as a unit (ISO 32000-2 §8.10).
+#[derive(Debug)]
+pub(crate) struct Form {
+    pub(crate) content: Vec<u8>,
+    pub(crate) matrix: Matrix,
+    pub(crate) bbox: Option<Rect>,
+    /// `None` if it uses those of the content that draws it.
+    pub(crate) resources: Option<Resources>,
+    pub(crate) is_group: bool,
+}
+
+impl XObject {
+    pub(crate) fn read(doc: &Document, id: ObjectId) -> Self {
+        let Ok(Some(stream)) = doc.stream(&Object::Reference(id)) else {
+            return XObject::Nothing;
+        };
+        match entry(doc, &stream.dict, "Subtype") {
+            Object::Name(name) if name.as_bytes() == b"Image" => XObject::Image,
+            Object::Name(name) if name.as_bytes() == b"Form" => Form::read(doc, &stream)
+                .map_or(XObject::Nothing, |form| XObject::Form(Rc::new(form))),
+            _ => XObject::Nothing,
+        }
+    }
+}
+
+impl Form {
+    fn read(doc: &Document, stream: &Stream) -> Option<Self> {
+        let content = doc.decode_stream(stream).ok()?;
+        let numbers = |key| number_array(doc, &entry(doc, &stream.dict, key));
+        let matrix = numbers("Matrix").and_then(|values| values.try_into().ok());
+        let bbox = numbers("BBox").and_then(|corners| match corners[..] {
+            [x0, y0, x1, y1] => Rect::from_corners(x0, y0, x1, y1),
+            _ => None,
+        });
+        let resources = match entry(doc, &stream.dict, "Resources") {
+            Object::Dictionary(resources) => Some(Resources::read(doc, &resources)),
+            _ => None,
+        };
+        Some(Self {
+            content,
+            matrix: matrix.map_or(Matrix::IDENTITY, Matrix),
+            bbox,
+            resources,
+            is_group: !sub_dictionary(doc, &stream.dict, "Group").is_empty(),
+        })
+    }
+}
