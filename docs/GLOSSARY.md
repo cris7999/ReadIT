@@ -96,4 +96,10 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **User / owner password** | Las dos contraseñas que puede tener un PDF. ReadIT abre con cualquiera, y pone la misma en las dos. |
 | **Partial** | Archivo del que solo están cifrados los adjuntos: se lee sin contraseña. |
 | **Protected copy** | Copia cifrada con AES-256 que guarda el menú; el original no cambia. |
+| **Mark** | Lo que se ve de una firma: un dibujo o una imagen, y unas líneas de texto. |
+| **Signer / identity** | Quien firma: un certificado y su clave, que está en un archivo o no sale de una tarjeta. |
+| **Update** | Cambios que se añaden al final de un archivo sin tocar lo que había, para que las firmas anteriores sigan valiendo. |
+| **Byte range** | Las partes del archivo que cubre una firma: todo menos el hueco donde va ella misma. |
+| **Stamp (ventana)** | Una firma que busca su sitio en la página. |
+| **Annotation / appearance** | Lo que va encima de una página (sellos, firmas, campos, notas) y el form que lo dibuja. |
 | **Selection** | El texto elegido, entre dos lugares que están entre letras, quizá de páginas distintas. |

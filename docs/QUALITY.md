@@ -155,11 +155,30 @@ los PDF de prueba que se abren, y las copias se abrieron con qpdf y con PDFium:
 Si una parte del archivo está dañada y no se puede leer, no se guarda la copia y se
 avisa, en vez de perderla: pasa en 8 archivos.
 
+### Firmas
+
+El 2026-12-22 se firmó con un certificado de pruebas, hecho con OpenSSL
+(`scripts/make_test_certificates.sh`), la primera página de los 1108 archivos que se
+abren y tienen páginas. Se comprobaron con otros programas:
+
+- **pyHanko**, que valida firmas europeas: íntegras, válidas, de confianza y
+  cubriendo todo el archivo en 1103. Los otros 5 no los sabe leer.
+- **PDFium:** la firma se ve en 1100. No los abre en 4 (2 piden contraseña), y en
+  `boundingBox_invalid`, cuya página no tiene tamaño, no se ve. Faltan 3 que tarda demasiado en dibujar.
+- **OpenSSL** da por buena la firma de `tracemonkey` como CAdES.
+
+El que más tarda en firmarse necesita 0,17 s. El DNIe se probó con una tarjeta
+simulada (`scripts/test_card.sh`, con SoftHSM), y falta probar uno de verdad.
+
 ### Dibujo, comparado con PDFium
 
 Se dibuja la página 1 de cada archivo a 72 ppp con `readit render` y con PDFium
 (`pypdfium2`), quitándole a PDFium las imágenes y los sombreados, que ReadIT
 todavía no dibuja.
+
+**Con anotaciones (2026-12-22):** al dibujar sellos, firmas y campos cambian 142
+archivos. 137 se parecen más a PDFium, y la diferencia media en ellos baja de 6,35 a
+1,86.
 
 **Con imágenes (M5, 2026-12-22):** PDFium ya solo se dibuja sin sombreados. 1085
 páginas comparadas; en 646 la diferencia media es de 1 o menos sobre 255, y en

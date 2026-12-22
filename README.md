@@ -5,8 +5,8 @@ en Windows y Linux.
 
 > Estado: **M5 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
 > y se maneja con el teclado o con el ratón, con miniaturas, índice, enlaces,
-> búsqueda, copia de texto y pantalla completa. Abre archivos con contraseña y
-> guarda copias cifradas.
+> búsqueda, copia de texto y pantalla completa. Abre archivos con contraseña, y
+> guarda copias cifradas o firmadas.
 > En marcha: M6, el rendimiento.
 
 ## Arquitectura
@@ -15,6 +15,7 @@ en Windows y Linux.
 |---|---|
 | `crates/readit-core` | El PDF en sí: lexer, objetos, tabla `xref`, streams y filtros. No sabe nada de ventanas ni gráficos. |
 | `crates/readit-render` | Interpreta el contenido de las páginas, genera una lista de dibujo y la rasteriza a través de un *trait* intercambiable. |
+| `crates/readit-sign` | Firma con el certificado de una persona, desde un archivo o una tarjeta como el DNIe. |
 | `crates/readit-cli` | Herramienta de terminal `readit`: información, volcado de objetos, página → PNG. |
 | `crates/readit-app` | El visor de escritorio (egui + wgpu). |
 
@@ -40,7 +41,12 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
 - **PDF con contraseña:** `readit`, en la terminal, no la pide: solo abre los que
   no la necesitan. No se leen los cifrados con un certificado. Los permisos
   (no imprimir, no copiar) no se aplican.
-- **Firmar PDF** desde el menú.
+- **Firmas:** el DNIe solo se ha probado con una tarjeta simulada. No se usan los
+  certificados instalados en Windows o en el navegador: hay que exportarlos a un
+  archivo `.p12` o `.pfx`. La firma no lleva sello de tiempo, y la ventana no
+  comprueba las firmas que ya tiene un archivo.
+- **Formularios:** no se pueden rellenar, y no se ven los campos que no traen su
+  propio dibujo.
 - **Dibujo:** patrones, sombreados, modos de fusión, máscaras y colores exactos
   (tintas planas, funciones de transferencia, perfiles ICC). Hoy `readit render` avisa de
   lo que falta en cada página.
@@ -92,6 +98,8 @@ cargo run --release -p readit-app -- documento.pdf
 | Moverse | Rueda, arrastrar desde un sitio sin texto, flechas arriba y abajo, Espacio, Av Pág / Re Pág, Inicio / Fin |
 | Seleccionar texto | Arrastrar sobre él; dos clics para una palabra, tres para una línea, Ctrl+A para todo |
 | Copiar | Ctrl+C o el botón derecho |
+| Firmar | Menú, *Firmar…*: dibujar la firma o elegir una imagen, añadir un certificado si se quiere, y hacer clic donde va (o arrastrar para darle tamaño) |
+| Proteger con contraseña | Menú, *Proteger con contraseña…* |
 | Zoom | Ctrl + rueda, Ctrl + `+` / `-` |
 | Página entera, tamaño real, ajustar al ancho | Ctrl+0, Ctrl+1, Ctrl+2 |
 | Pantalla completa | F11 o F; Esc para salir |
@@ -99,6 +107,12 @@ cargo run --release -p readit-app -- documento.pdf
 
 Es clara u oscura según el sistema. En Linux, abrir archivos desde la ventana necesita `xdg-desktop-portal` o `zenity`; WSL no
 suele traerlos, pero se puede pasar el archivo como argumento.
+
+Las dos cosas guardan una copia; el original no cambia. Una firma sin certificado
+es solo un dibujo. Con él es una firma electrónica avanzada (PAdES B-B), que
+otros programas pueden comprobar. Para firmar con el DNIe hace falta un lector y su
+[programa](https://www.dnielectronico.es); con otra tarjeta, la variable
+`READIT_PKCS11` dice dónde está el suyo.
 
 La terminal:
 
