@@ -85,6 +85,8 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **ToUnicode** | Tabla de una fuente que dice qué carácter es cada código; sin ella hay que deducirlo. |
 | **Folded** | Texto sin mayúsculas, acentos ni variantes de comillas y guiones, para comparar. |
 | **Rasterizer** | Componente que convierte la display list en píxeles. En ReadIT está detrás de un *trait*. |
+| **Step** | Un elemento de la display list ya preparado para dibujarse, en píxeles. |
+| **Band** | Franja de la página que un hilo dibuja por su cuenta, solo con lo que la toca. |
 | **Wish** | Un dibujo que la ventana necesita: página, escala y parte (entera, detalle o miniatura). |
 | **Detail** | Con mucho zoom, el trozo de la página que se ve, dibujado aparte para que sea nítido. |
 | **Goal / spot** | Lo mismo que *target* y *place*, pero en los puntos de la página tal como se ve en la ventana. |

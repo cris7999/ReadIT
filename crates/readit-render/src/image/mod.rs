@@ -1,5 +1,6 @@
 //! Images (ISO 32000-2 §8.9): from what a file holds to what can be drawn.
 
+mod ahead;
 mod codec;
 mod samples;
 
@@ -13,7 +14,9 @@ use crate::dict::{entry, number, number_array};
 use crate::image::codec::{Decoded, decode};
 use crate::image::samples::Samples;
 use crate::picture::{Colors, Picture, Raster};
-use crate::resources::Resources;
+use crate::resources::ColorSpaces;
+
+pub(crate) use ahead::read_ahead;
 
 /// An image ready to be drawn.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,20 +31,20 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    /// The image in `stream`, whose color space may be one of `resources`.
+    /// The image in `stream`, whose color space may be one of `spaces`.
     /// `None` if it is broken or has more than `limit` samples.
     pub(crate) fn read(
         doc: &Document,
         stream: &Stream,
-        resources: &Resources,
+        spaces: &ColorSpaces,
         limit: usize,
     ) -> Option<Self> {
         if is_stencil(doc, stream) {
             let stencil = read_stencil(doc, stream, limit)?;
             return Some(Image::Stencil(Arc::new(stencil)));
         }
-        let source = Source::read(doc, stream, resources, limit)?;
-        let alpha = source.alpha(doc, &stream.dict, resources, limit);
+        let source = Source::read(doc, stream, spaces, limit)?;
+        let alpha = source.alpha(doc, &stream.dict, spaces, limit);
         let is_approximate = source.space.is_approximate();
         let picture = Picture {
             colors: source.into_colors()?,
@@ -70,10 +73,10 @@ struct Source {
 }
 
 impl Source {
-    fn read(doc: &Document, stream: &Stream, resources: &Resources, limit: usize) -> Option<Self> {
+    fn read(doc: &Document, stream: &Stream, spaces: &ColorSpaces, limit: usize) -> Option<Self> {
         let space = match entry(doc, &stream.dict, "ColorSpace") {
             Object::Null => None,
-            Object::Name(name) => Some(resources.color_space(&name)),
+            Object::Name(name) => Some(spaces.named(&name)),
             space => Some(ColorSpace::read(doc, &space)),
         };
         let mut decoded = read_samples(doc, stream, space.as_ref(), limit)?;
@@ -101,12 +104,12 @@ impl Source {
         &self,
         doc: &Document,
         dict: &Dictionary,
-        resources: &Resources,
+        spaces: &ColorSpaces,
         limit: usize,
     ) -> Option<Raster<1>> {
         let mask = |key| doc.stream(dict.get(key)?).ok()?;
         if let Some(mask) = mask("SMask") {
-            return read_soft_mask(doc, &mask, resources, limit);
+            return read_soft_mask(doc, &mask, spaces, limit);
         }
         if number(&entry(doc, dict, "SMaskInData")).is_some_and(|kind| kind > 0.0) {
             return self.decoded.alpha.clone();
@@ -115,7 +118,7 @@ impl Source {
             return if is_stencil(doc, &mask) {
                 read_stencil(doc, &mask, limit)
             } else {
-                read_soft_mask(doc, &mask, resources, limit)
+                read_soft_mask(doc, &mask, spaces, limit)
             };
         }
         let hidden = number_array(doc, &entry(doc, dict, "Mask"))?;
@@ -147,10 +150,10 @@ impl Source {
 fn read_soft_mask(
     doc: &Document,
     mask: &Stream,
-    resources: &Resources,
+    spaces: &ColorSpaces,
     limit: usize,
 ) -> Option<Raster<1>> {
-    match Source::read(doc, mask, resources, limit)?.into_colors()? {
+    match Source::read(doc, mask, spaces, limit)?.into_colors()? {
         Colors::Gray(alpha) => Some(alpha),
         Colors::Rgb(_) => None,
     }
@@ -206,7 +209,6 @@ fn read_samples(
 mod tests {
     use super::*;
     use crate::interpreter::tests::stream;
-    use crate::layers::Layers;
     use readit_core::object::ObjectId;
     use readit_core::test_pdf::pdf;
 
@@ -218,11 +220,10 @@ mod tests {
         let catalog = "<< /Type /Catalog /Pages << >> >>";
         all.insert(0, catalog);
         let doc = Document::from_bytes(pdf(&all)).expect("should open");
-        let layers = Layers::read(&doc);
-        let resources = Resources::read(&doc, &layers, &Dictionary::new());
+        let spaces = ColorSpaces::default();
         let id = Object::Reference(ObjectId::new(2, 0));
         let stream = doc.stream(&id).expect("should be read").expect("a stream");
-        Image::read(&doc, &stream, &resources, LIMIT)
+        Image::read(&doc, &stream, &spaces, LIMIT)
     }
 
     fn picture(objects: &[&str]) -> Picture {

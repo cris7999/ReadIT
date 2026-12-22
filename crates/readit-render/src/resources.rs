@@ -16,9 +16,21 @@ use crate::geometry::Matrix;
 use crate::image::Image;
 use crate::layers::Layers;
 
+/// The color spaces with a name.
+#[derive(Debug, Default)]
+pub(crate) struct ColorSpaces(HashMap<Name, ColorSpace>);
+
+impl ColorSpaces {
+    /// The color space called `name`, by the page or by the format.
+    pub(crate) fn named(&self, name: &Name) -> ColorSpace {
+        let known = self.0.get(name).cloned();
+        known.unwrap_or_else(|| ColorSpace::named(name.as_bytes()))
+    }
+}
+
 /// Read once, before the content that uses them.
 pub(crate) struct Resources {
-    pub(crate) color_spaces: HashMap<Name, ColorSpace>,
+    pub(crate) color_spaces: ColorSpaces,
     pub(crate) states: HashMap<Name, Dictionary>,
     pub(crate) xobjects: HashMap<Name, ObjectId>,
     pub(crate) fonts: HashMap<Name, FontEntry>,
@@ -40,7 +52,7 @@ impl Resources {
         let hidden = |object: &Object| (!layers.shows(doc, object)).then_some(());
         let category = |key| sub_dictionary(doc, resources, key);
         Self {
-            color_spaces: named(&category("ColorSpace"), color_space),
+            color_spaces: ColorSpaces(named(&category("ColorSpace"), color_space)),
             states: named(&category("ExtGState"), state),
             xobjects: named(&category("XObject"), xobject),
             fonts: named(&category("Font"), |object| Some(FontEntry::new(object))),
@@ -49,19 +61,11 @@ impl Resources {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.color_spaces.len()
+        self.color_spaces.0.len()
             + self.states.len()
             + self.xobjects.len()
             + self.fonts.len()
             + self.hidden_layers.len()
-    }
-
-    /// The color space called `name`, by the page or by the format.
-    pub(crate) fn color_space(&self, name: &Name) -> ColorSpace {
-        self.color_spaces
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| ColorSpace::named(name.as_bytes()))
     }
 }
 
@@ -127,7 +131,7 @@ impl XObject {
         }
         match entry(doc, &stream.dict, "Subtype") {
             Object::Name(name) if name.as_bytes() == b"Image" => {
-                Image::read(doc, &stream, resources, limit)
+                Image::read(doc, &stream, &resources.color_spaces, limit)
                     .map_or(XObject::BrokenImage, XObject::Image)
             }
             Object::Name(name) if name.as_bytes() == b"Form" => Form::read(doc, layers, &stream)

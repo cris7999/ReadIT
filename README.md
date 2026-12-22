@@ -6,7 +6,7 @@ en Windows y Linux.
 > Estado: **M5 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
 > y se maneja con el teclado o con el ratón, con miniaturas, índice, enlaces,
 > búsqueda y pantalla completa.
-> Lo siguiente es M6, el rendimiento.
+> En marcha: M6, el rendimiento.
 
 ## Arquitectura
 
@@ -19,7 +19,8 @@ en Windows y Linux.
 
 Escribimos nosotros el análisis del PDF y el intérprete de páginas. Para
 rasterizar, leer fuentes y decodificar imágenes usamos crates especializados,
-detrás de interfaces que permiten sustituirlos.
+detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y está en
+[`vendor`](vendor/README.md).
 
 ## Hitos
 
@@ -124,7 +125,7 @@ cargo run --release -p readit-cli -- render documento.pdf 1 pagina.png 150
 
 Dibuja una página (la 1) en un PNG a los puntos por pulgada indicados (150 si no
 se dice nada). El dibujo lo hace [`vello_cpu`](https://crates.io/crates/vello_cpu)
-con varios hilos.
+con un hilo para cada franja de la página.
 
 ## Documentación
 

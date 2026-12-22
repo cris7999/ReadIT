@@ -73,6 +73,27 @@ verdad; además se comprobó en la pantalla de WSL.
 dos `run` (16,0 y 13,3), que reparten las órdenes, y `icon::draw` (12,0). Los
 tres son un `match` con una línea por caso. No se han pasado mutantes.
 
+**Estado tras la primera parte de M6 (2026-12-22):** medido con las 3 primeras
+páginas de 963 archivos de prueba, a escala 2 y con 12 hilos:
+
+| | Antes | Ahora |
+|---|---|---|
+| Suma de la peor página de cada archivo | 6,1 s | 3,3 s |
+| Archivos en los que ReadIT tarda menos que PDFium | 280 | 637 |
+| Página normal de un artículo, dibujarla | 20 ms | 4 ms |
+| Página con 9300 letras, dibujarla | 40 ms | 7 ms |
+| Imagen JPEG 2000 grande, leerla | 266 ms | 42–62 ms |
+
+PDFium se midió desde Python, con 4 procesos a la vez, y dibuja cosas que a ReadIT
+aún le faltan: sirve para saber dónde vamos por detrás, no como marcador. Para
+comprobar que no cambia el dibujo se compara el hash de los píxeles de 1189 páginas.
+Con el JPEG que usa instrucciones del procesador se ganaría un 30 %, pero esa parte
+de `zune-jpeg` usa `unsafe`. Cortar la página en más o menos franjas cambia los
+píxeles en 1 o 2 de 255 como mucho, salvo 3 puntos de un archivo (4 de 255).
+Por encima de CRAP 10 quedan, además de los `match` ya dichos, `Plan::step` (13,0),
+`Navigator::place` (13,7), `into_colors` (11,0), `named_places` (10,4) y `left_top`
+(10,2). No se han pasado mutantes.
+
 **Estado al añadir índice, enlaces y búsqueda (2026-12-22):** los dos `run`,
 `control` y `icon::draw` siguen por encima de CRAP 10 por lo mismo: un `match` con
 una línea por orden o icono. dryer no encuentra duplicados. La búsqueda se

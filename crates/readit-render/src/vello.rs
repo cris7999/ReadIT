@@ -42,8 +42,6 @@ const MAX_PICTURE_PIXELS: usize = 256 << 20;
 /// The page is drawn in bands, each in a thread, if they have at least this
 /// many rows. It is a multiple of the 4 rows that vello_cpu draws at once.
 const MIN_BAND: usize = 64;
-/// Most bands: more than the usual threads, since some take longer.
-const MAX_BANDS: usize = 24;
 /// Fewer items than this are not worth another thread.
 const MIN_ITEMS: usize = 256;
 
@@ -80,7 +78,8 @@ impl Rasterizer for VelloCpu {
         ]);
         let steps = Plan::new(list, page, (width, height)).steps(list);
         let rows = usize::from(height)
-            .div_ceil(MAX_BANDS)
+            // With more bands than threads, what is in several costs more.
+            .div_ceil(rayon::current_num_threads())
             .next_multiple_of(4)
             .max(MIN_BAND);
         let row = usize::from(width) * 4;

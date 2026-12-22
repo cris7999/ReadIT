@@ -16,7 +16,7 @@ use crate::dict::{entry, number, number_array};
 use crate::display_list::{Color, DisplayList, FillRule, Item, Shape, Skipped};
 use crate::font::{Font, Meanings};
 use crate::geometry::{Matrix, Path, Point};
-use crate::image::Image;
+use crate::image::{Image, read_ahead};
 use crate::layers::Layers;
 use crate::page_text::{Area, PageText, TextReader};
 use crate::resources::{FontEntry, Form, Resources, XObject};
@@ -149,6 +149,8 @@ pub(crate) struct Interpreter<'a> {
     pub(crate) keeps_color: bool,
     pub(crate) fonts: HashMap<ObjectId, Option<Rc<Font>>>,
     xobjects: HashMap<ObjectId, XObject>,
+    /// Images read before they are drawn.
+    images_ahead: HashMap<ObjectId, Image>,
     /// The forms being drawn, each inside the one before.
     open_forms: Vec<ObjectId>,
     work_left: usize,
@@ -176,6 +178,7 @@ impl<'a> Interpreter<'a> {
             keeps_color: false,
             fonts: HashMap::new(),
             xobjects: HashMap::new(),
+            images_ahead: HashMap::new(),
             open_forms: Vec::new(),
             work_left: MAX_WORK,
             parts_left: max_parts,
@@ -191,6 +194,11 @@ impl<'a> Interpreter<'a> {
         let outer_text = std::mem::take(&mut self.text);
         let outer_keeps_color = std::mem::take(&mut self.keeps_color);
         self.spend(content.len(), 0);
+        if self.reader.is_none() && !self.stopped {
+            let known = |id: &ObjectId| self.xobjects.contains_key(id);
+            let images = read_ahead(self.doc, content, resources, self.work_left, known);
+            self.images_ahead.extend(images);
+        }
         let mut reader = Content::new(content);
         let mut operands = Vec::new();
         while !self.stopped
@@ -550,7 +558,7 @@ impl<'a> Interpreter<'a> {
 
     fn set_color_space(&mut self, side: Side, operands: &[Object], resources: &Resources) {
         if let [.., Object::Name(name)] = operands {
-            let space = resources.color_space(name);
+            let space = resources.color_spaces.named(name);
             self.state.ink(side).set_space(space);
         }
     }
@@ -620,7 +628,10 @@ impl<'a> Interpreter<'a> {
         if self.reader.is_some() && self.is_image(id) {
             return XObject::Nothing;
         }
-        let xobject = XObject::read(self.doc, &self.layers, id, resources, self.work_left);
+        let ahead = self.images_ahead.remove(&id).map(XObject::Image);
+        let xobject = ahead.unwrap_or_else(|| {
+            XObject::read(self.doc, &self.layers, id, resources, self.work_left)
+        });
         let work = match &xobject {
             XObject::Form(form) => form.resources.as_ref().map_or(0, Resources::len) * FORM_WORK,
             XObject::Image(image) => image.len(),
@@ -648,7 +659,7 @@ impl<'a> Interpreter<'a> {
             dict: dict.clone(),
             data: data.as_bytes().to_vec(),
         };
-        match Image::read(self.doc, &stream, resources, self.work_left) {
+        match Image::read(self.doc, &stream, &resources.color_spaces, self.work_left) {
             Some(image) => {
                 self.spend(image.len(), 0);
                 self.draw_image(image);
