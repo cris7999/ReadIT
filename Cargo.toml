@@ -33,10 +33,12 @@ png = "0.18.1"
 hayro-cmap = "0.1.2"
 # Reads font files of every format; forbids unsafe code.
 skrifa = { version = "0.50.0", features = ["type1"] }
-# Draws paths on the CPU with several threads; forbids unsafe code.
 # To search without accents nor ligatures.
 unicode-normalization = "0.1.26"
-vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
+# Shares work between the cores.
+rayon = "1.11"
+# Draws paths on the CPU; forbids unsafe code.
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
 # The window. Linux libraries are loaded when it runs, not needed to build.
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "links", "wgpu", "wayland", "x11"] }
 # The dialog that asks for a file.

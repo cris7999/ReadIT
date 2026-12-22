@@ -2,14 +2,17 @@
 
 mod pictures;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::hash_map::{Entry, HashMap};
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect, Shape as _, Stroke};
-use vello_cpu::peniko::{Fill, ImageAlphaType, ImageSampler};
+use vello_cpu::peniko::{Fill, ImageSampler};
 use vello_cpu::{
-    ImageSource, Pixmap, RasterizerSettings, RenderContext, ResetOptions, Resources, TargetInit,
+    ImageSource, Pixmap, PixmapMut, RasterizerSettings, RenderContext, ResetOptions, Resources,
+    TargetInit,
 };
 
 use crate::display_list::{
@@ -36,10 +39,23 @@ const MAX_STRETCH: f64 = 1e4;
 /// Most pixels of the pictures of a page, each at the size it is drawn: 1 GB.
 const MAX_PICTURE_PIXELS: usize = 256 << 20;
 
-/// Keeps its threads and memory from one page to the next.
+/// The page is drawn in bands, each in a thread, if they have at least this
+/// many rows. It is a multiple of the 4 rows that vello_cpu draws at once.
+const MIN_BAND: usize = 64;
+/// Most bands: more than the usual threads, since some take longer.
+const MAX_BANDS: usize = 24;
+/// Fewer items than this are not worth another thread.
+const MIN_ITEMS: usize = 256;
+
+/// Keeps its memory from one page to the next.
 #[derive(Default)]
 pub struct VelloCpu {
-    context: Option<RenderContext>,
+    bands: Vec<Option<Band>>,
+}
+
+/// What draws a band. It shares nothing with the others.
+struct Band {
+    context: RenderContext,
     resources: Resources,
 }
 
@@ -54,143 +70,315 @@ impl Rasterizer for VelloCpu {
             return Err(ImageTooLarge);
         }
         let Area { width, height, .. } = area;
-        let context = self
-            .context
-            .get_or_insert_with(|| RenderContext::new(width, height));
-        context.reset_with(ResetOptions {
-            size: Some((width, height)),
-            ..ResetOptions::default()
-        });
-        let mut painter = Painter {
-            context,
-            page: Matrix([
-                scale,
-                0.0,
-                0.0,
-                scale,
-                -f64::from(area.left),
-                -f64::from(area.top),
-            ]),
-            dashes_left: MAX_DASHES,
-            pixels_left: MAX_PICTURE_PIXELS,
-            pixmaps: HashMap::new(),
-        };
-        for item in &list.items {
-            painter.draw(item);
+        let page = Matrix([
+            scale,
+            0.0,
+            0.0,
+            scale,
+            -f64::from(area.left),
+            -f64::from(area.top),
+        ]);
+        let steps = Plan::new(list, page, (width, height)).steps(list);
+        let rows = usize::from(height)
+            .div_ceil(MAX_BANDS)
+            .next_multiple_of(4)
+            .max(MIN_BAND);
+        let row = usize::from(width) * 4;
+        let mut rgba = vec![0; row * usize::from(height)];
+        let count = usize::from(height).div_ceil(rows);
+        if self.bands.len() < count {
+            self.bands.resize_with(count, || None);
         }
-        context.flush();
-        let settings = RasterizerSettings {
-            target_init: TargetInit::Clear(AlphaColor::WHITE),
-            ..RasterizerSettings::default()
-        };
-        let mut pixels = Pixmap::new(width, height);
-        context.render_with(&mut pixels, &mut self.resources, settings);
+        let bands = self
+            .bands
+            .par_iter_mut()
+            .zip(rgba.par_chunks_mut(row * rows));
+        bands.enumerate().for_each(|(i, (band, pixels))| {
+            // Both fit, since they are at most the height.
+            let height = (pixels.len() / row) as u16;
+            let band = band.get_or_insert_with(|| Band {
+                context: RenderContext::new(width, height),
+                resources: Resources::default(),
+            });
+            band.paint(&steps, (i * rows) as f64, (width, height), pixels);
+        });
         Ok(Image {
             width,
             height,
-            // Nothing changes, since every pixel is opaque.
-            rgba: pixels.take_rgba8(ImageAlphaType::AlphaPremultiplied),
+            rgba,
         })
     }
 }
 
-struct Painter<'a> {
-    context: &'a mut RenderContext,
+impl Band {
+    /// Draws what falls in the band that starts at the row `top`.
+    fn paint(&mut self, steps: &[Step], top: f64, size: (u16, u16), pixels: &mut [u8]) {
+        let (width, height) = size;
+        self.context.reset_with(ResetOptions {
+            size: Some(size),
+            ..ResetOptions::default()
+        });
+        let area = Rect::new(0.0, top, width.into(), top + f64::from(height));
+        let mut rest = steps.iter();
+        while let Some(step) = rest.next() {
+            if step.touches(&area) {
+                self.take(&step.action, Affine::translate((0.0, -top)));
+            } else if let Action::Clip { steps, .. } = step.action {
+                // Nothing of what it clips is seen.
+                rest = rest.as_slice()[steps..].iter();
+            }
+        }
+        let Some(target) = PixmapMut::new(width, height, pixels) else {
+            return;
+        };
+        self.context.flush();
+        let settings = RasterizerSettings {
+            target_init: TargetInit::Clear(AlphaColor::WHITE),
+            ..RasterizerSettings::default()
+        };
+        self.context
+            .render_with(target, &mut self.resources, settings);
+    }
+
+    /// Does `action`, with `place` from the page to the band.
+    fn take(&mut self, action: &Action, place: Affine) {
+        let context = &mut self.context;
+        context.set_transform(place);
+        match action {
+            Action::Fill {
+                outline,
+                rule,
+                color,
+            } => {
+                context.set_fill_rule(*rule);
+                context.set_paint(paint(*color));
+                context.fill_path(outline);
+            }
+            Action::Stroke {
+                outline,
+                turn,
+                stroke,
+                color,
+            } => {
+                context.set_transform(place * *turn);
+                context.set_stroke(stroke.clone());
+                context.set_paint(paint(*color));
+                context.stroke_path(outline);
+            }
+            Action::Picture {
+                place,
+                pixmap,
+                alpha,
+            } => {
+                context.set_fill_rule(Fill::NonZero);
+                context.set_paint(vello_cpu::Image {
+                    image: ImageSource::Pixmap(pixmap.clone()),
+                    sampler: ImageSampler {
+                        quality: place.quality,
+                        alpha: *alpha,
+                        ..ImageSampler::default()
+                    },
+                });
+                context.set_paint_transform(place.pixels);
+                context.fill_path(&place.outline);
+                context.reset_paint_transform();
+            }
+            Action::Clip { outline, rule, .. } => {
+                context.set_fill_rule(*rule);
+                context.push_clip_path(outline);
+            }
+            Action::Unclip => context.pop_clip(),
+            Action::Group { alpha } => context.push_opacity_layer(*alpha),
+            Action::EndGroup => context.pop_layer(),
+        }
+    }
+}
+
+/// An item ready to be drawn, in pixels.
+struct Step {
+    /// Nothing is drawn out of it. `None` for what has no place.
+    bounds: Option<Rect>,
+    action: Action,
+}
+
+impl Step {
+    fn touches(&self, area: &Rect) -> bool {
+        let Some(bounds) = self.bounds else {
+            return true;
+        };
+        // Written so that what is not a number touches everything.
+        let is_apart = bounds.x1 < area.x0
+            || bounds.x0 > area.x1
+            || bounds.y1 < area.y0
+            || bounds.y0 > area.y1;
+        !is_apart
+    }
+}
+
+enum Action {
+    Fill {
+        outline: BezPath,
+        rule: Fill,
+        color: Color,
+    },
+    /// `turn` goes after the outline has its width.
+    Stroke {
+        outline: BezPath,
+        turn: Affine,
+        stroke: Stroke,
+        color: Color,
+    },
+    Picture {
+        place: Place,
+        pixmap: Arc<Pixmap>,
+        alpha: f32,
+    },
+    Clip {
+        outline: BezPath,
+        rule: Fill,
+        /// How many of the next steps it clips, with its `Unclip`.
+        steps: usize,
+    },
+    Unclip,
+    Group {
+        alpha: f32,
+    },
+    EndGroup,
+}
+
+/// What has to be decided for the page as a whole, before its items are
+/// prepared in any order.
+struct Plan {
     /// From the page to the pixels.
     page: Matrix,
-    dashes_left: f64,
-    /// How many more pixels pictures may take.
-    pixels_left: usize,
+    /// The items whose dashes would be too many to be drawn one by one.
+    too_dashed: HashSet<usize>,
     /// The pictures of this page, ready to be painted.
     pixmaps: HashMap<PixmapKey, Arc<Pixmap>>,
 }
 
-impl Painter<'_> {
-    fn picture(&mut self, source: Source, transform: &Matrix, alpha: f32) {
-        let Some(place) = Place::new(&transform.then(&self.page), source.size()) else {
-            return;
-        };
-        let bounds = place.outline.bounding_box();
-        let (width, height) = (self.context.width(), self.context.height());
-        if !bounds.overlaps(Rect::new(0.0, 0.0, width.into(), height.into())) {
-            return;
+impl Plan {
+    fn new(list: &DisplayList, page: Matrix, size: (u16, u16)) -> Self {
+        let mut dashes_left = MAX_DASHES;
+        let mut too_dashed = HashSet::new();
+        let mut pixels_left = MAX_PICTURE_PIXELS;
+        let mut sources = HashMap::new();
+        for (i, item) in list.items.iter().enumerate() {
+            if let Item::Stroke { shape, style, .. } = item {
+                let count = count_dashes(shape, style, &page);
+                if count <= dashes_left {
+                    dashes_left -= count;
+                } else {
+                    too_dashed.insert(i);
+                }
+            } else if let Some((source, place)) = placed(item, &page)
+                && place.touches(size)
+                && let Entry::Vacant(entry) = sources.entry(source.key(place.size))
+            {
+                let pixels = usize::from(place.size.0) * usize::from(place.size.1);
+                if let Some(left) = pixels_left.checked_sub(pixels) {
+                    pixels_left = left;
+                    entry.insert((source, place.size));
+                }
+            }
         }
-        let (width, height) = place.size;
-        let key = (source.key(), width, height);
-        let known = self.pixmaps.get(&key).cloned();
-        let pixmap = known.or_else(|| {
-            let pixels = usize::from(width) * usize::from(height);
-            self.pixels_left = self.pixels_left.checked_sub(pixels)?;
-            let pixmap = Arc::new(source.pixmap(width, height));
-            self.pixmaps.insert(key, pixmap.clone());
-            Some(pixmap)
-        });
-        let Some(pixmap) = pixmap else {
-            return;
+        let pixmap = |(key, (source, size)): (PixmapKey, (Source, (u16, u16)))| {
+            (key, Arc::new(source.pixmap(size.0, size.1)))
         };
-        self.context.reset_transform();
-        self.context.set_fill_rule(Fill::NonZero);
-        self.context.set_paint(vello_cpu::Image {
-            image: ImageSource::Pixmap(pixmap),
-            sampler: ImageSampler {
-                quality: place.quality,
-                alpha,
-                ..ImageSampler::default()
-            },
-        });
-        self.context.set_paint_transform(place.pixels);
-        self.context.fill_path(&place.outline);
-        self.context.reset_paint_transform();
+        Self {
+            page,
+            too_dashed,
+            pixmaps: sources.into_par_iter().map(pixmap).collect(),
+        }
     }
 
-    fn draw(&mut self, item: &Item) {
-        match item {
-            Item::Fill { shape, rule, color } => {
-                let outline = thicken(self.outline(shape, *rule));
-                self.context.set_paint(paint(*color));
-                self.context.fill_path(&outline);
+    fn steps(&self, list: &DisplayList) -> Vec<Step> {
+        let items = list.items.par_iter().enumerate().with_min_len(MIN_ITEMS);
+        let mut steps: Vec<Step> = items.filter_map(|(i, item)| self.step(i, item)).collect();
+        let mut open = Vec::new();
+        for i in 0..steps.len() {
+            match steps[i].action {
+                Action::Clip { .. } => open.push(i),
+                Action::Unclip => {
+                    if let Some(start) = open.pop()
+                        && let Action::Clip { steps, .. } = &mut steps[start].action
+                    {
+                        *steps = i - start;
+                    }
+                }
+                _ => {}
             }
+        }
+        steps
+    }
+
+    /// `None` if nothing of the item can be seen.
+    fn step(&self, index: usize, item: &Item) -> Option<Step> {
+        let (bounds, action) = match item {
+            Item::Fill { shape, rule, color } => self.fill(shape, *rule, *color, thicken),
             Item::Glyph { shape, color } => {
-                let outline = self.outline(shape, FillRule::NonZero);
-                self.context.set_paint(paint(*color));
-                self.context.fill_path(&outline);
+                self.fill(shape, FillRule::NonZero, *color, |outline| outline)
             }
             Item::Stroke {
                 shape,
                 style,
                 color,
-            } => self.stroke(shape, style, *color),
-            Item::Picture {
-                picture,
-                transform,
-                alpha,
-            } => self.picture(Source::Picture(picture), transform, *alpha),
-            Item::Stencil {
-                stencil,
-                transform,
-                color,
-            } => self.picture(Source::Stencil(stencil, *color), transform, 1.0),
+            } => self.stroke(index, shape, style, *color)?,
+            Item::Picture { alpha, .. } => self.picture(item, *alpha)?,
+            Item::Stencil { .. } => self.picture(item, 1.0)?,
             Item::Clip { shape, rule } => {
-                let outline = self.outline(shape, *rule);
-                self.context.push_clip_path(&outline);
+                let outline = outline(&shape.path, &shape.transform.then(&self.page));
+                let bounds = bounds(outline.elements());
+                let action = Action::Clip {
+                    outline,
+                    rule: fill_rule(*rule),
+                    steps: 0,
+                };
+                (bounds, action)
             }
-            Item::Unclip => self.context.pop_clip(),
-            Item::Group { alpha } => self.context.push_opacity_layer(*alpha),
-            Item::EndGroup => self.context.pop_layer(),
-        }
+            Item::Unclip => (None, Action::Unclip),
+            Item::Group { alpha } => (None, Action::Group { alpha: *alpha }),
+            Item::EndGroup => (None, Action::EndGroup),
+        };
+        Some(Step { bounds, action })
     }
 
-    /// The outline of `shape` in pixels, ready to be filled with `rule`.
-    fn outline(&mut self, shape: &Shape, rule: FillRule) -> BezPath {
-        self.context.reset_transform();
-        self.context.set_fill_rule(match rule {
-            FillRule::NonZero => Fill::NonZero,
-            FillRule::EvenOdd => Fill::EvenOdd,
-        });
-        outline(&shape.path, &shape.transform.then(&self.page))
+    fn fill(
+        &self,
+        shape: &Shape,
+        rule: FillRule,
+        color: Color,
+        finish: impl Fn(BezPath) -> BezPath,
+    ) -> (Option<Rect>, Action) {
+        let outline = finish(outline(&shape.path, &shape.transform.then(&self.page)));
+        let bounds = bounds(outline.elements());
+        let action = Action::Fill {
+            outline,
+            rule: fill_rule(rule),
+            color,
+        };
+        (bounds, action)
     }
 
-    fn stroke(&mut self, shape: &Shape, style: &StrokeStyle, color: Color) {
+    fn picture(&self, item: &Item, alpha: f32) -> Option<(Option<Rect>, Action)> {
+        let (source, place) = placed(item, &self.page)?;
+        let pixmap = self.pixmaps.get(&source.key(place.size))?.clone();
+        let bounds = place.outline.bounding_box();
+        let action = Action::Picture {
+            place,
+            pixmap,
+            alpha,
+        };
+        Some((Some(bounds), action))
+    }
+
+    fn stroke(
+        &self,
+        index: usize,
+        shape: &Shape,
+        style: &StrokeStyle,
+        mut color: Color,
+    ) -> Option<(Option<Rect>, Action)> {
         let matrix = shape.transform.then(&self.page);
         let scale = matrix.scale();
         let width = style.width * scale;
@@ -200,25 +388,67 @@ impl Painter<'_> {
             // The thinnest line is as thin in every direction.
             (matrix, Matrix::IDENTITY)
         };
-        if turn.0[..4].iter().any(|number| number.abs() > MAX_STRETCH) {
-            return;
+        let stretch = turn.0[..4]
+            .iter()
+            .fold(0.0, |most: f64, part| most.max(part.abs()));
+        if stretch > MAX_STRETCH {
+            return None;
         }
         let width = width.clamp(MIN_THICKNESS, MAX_COORDINATE);
         let mut stroke = pen(style, width);
-        let mut color = color;
         if let Some(dashes) = Dashes::new(style, scale) {
-            let count = path_length(&shape.path) * scale / dashes.period;
-            if dashes.period >= MIN_DASH_PERIOD && count <= self.dashes_left {
-                self.dashes_left -= count;
+            if dashes.can_be_seen() && !self.too_dashed.contains(&index) {
                 stroke = stroke.with_dashes(dashes.phase, dashes.lengths);
             } else if style.cap == LineCap::Butt {
                 color.alpha *= dashes.ink as f32;
             }
         }
-        self.context.set_transform(Affine::new(turn.0));
-        self.context.set_stroke(stroke);
-        self.context.set_paint(paint(color));
-        self.context.stroke_path(&outline(&shape.path, &grow));
+        let outline = outline(&shape.path, &grow);
+        let turn = Affine::new(turn.0);
+        // The farthest that a corner or an end goes, in any direction.
+        let reach = width * style.miter_limit.max(2.0) * stretch;
+        let bounds = bounds(outline.elements())
+            .map(|bounds| turn.transform_rect_bbox(bounds).inflate(reach, reach));
+        let action = Action::Stroke {
+            outline,
+            turn,
+            stroke,
+            color,
+        };
+        Some((bounds, action))
+    }
+}
+
+/// The picture of an item and where it goes, if it has one that can be seen.
+fn placed<'a>(item: &'a Item, page: &Matrix) -> Option<(Source<'a>, Place)> {
+    let (source, transform) = match item {
+        Item::Picture {
+            picture, transform, ..
+        } => (Source::Picture(picture), transform),
+        Item::Stencil {
+            stencil,
+            transform,
+            color,
+        } => (Source::Stencil(stencil, *color), transform),
+        _ => return None,
+    };
+    let place = Place::new(&transform.then(page), source.size())?;
+    Some((source, place))
+}
+
+/// How many dashes a line has, if they can be told apart.
+fn count_dashes(shape: &Shape, style: &StrokeStyle, page: &Matrix) -> f64 {
+    let scale = shape.transform.then(page).scale();
+    match Dashes::new(style, scale) {
+        Some(dashes) if dashes.can_be_seen() => path_length(&shape.path) * scale / dashes.period,
+        _ => 0.0,
+    }
+}
+
+fn fill_rule(rule: FillRule) -> Fill {
+    match rule {
+        FillRule::NonZero => Fill::NonZero,
+        FillRule::EvenOdd => Fill::EvenOdd,
     }
 }
 
@@ -252,6 +482,10 @@ impl Dashes {
             phase: (style.dash_phase * scale).rem_euclid(period),
             ink: ink / period,
         })
+    }
+
+    fn can_be_seen(&self) -> bool {
+        self.period >= MIN_DASH_PERIOD
     }
 }
 
@@ -337,10 +571,10 @@ fn thin_box(subpath: &[PathEl]) -> Option<Rect> {
     }
 }
 
-/// The box around the points of a subpath, also those that control curves.
-fn bounds(subpath: &[PathEl]) -> Option<Rect> {
-    let start = subpath.first()?.end_point()?;
-    let points = subpath.iter().flat_map(|element| match *element {
+/// The box around the points of a path, also those that control curves.
+fn bounds(path: &[PathEl]) -> Option<Rect> {
+    let start = path.first()?.end_point()?;
+    let points = path.iter().flat_map(|element| match *element {
         PathEl::MoveTo(point) | PathEl::LineTo(point) => [point; 3],
         PathEl::QuadTo(a, point) => [a, point, point],
         PathEl::CurveTo(a, b, point) => [a, b, point],
@@ -1034,5 +1268,52 @@ mod tests {
             rasterizer.render_area(&list, 1.0, empty),
             Err(ImageTooLarge)
         );
+    }
+
+    #[test]
+    fn bands_are_not_seen() {
+        let draw = |from, to, width| stroke(line(from, to), wide(width));
+        let list = DisplayList {
+            width: 40.0,
+            height: 300.0,
+            items: vec![
+                fill(rect(2.0, 0.0, 9.0, 300.0), BLACK),
+                Item::Clip {
+                    shape: rect(5.0, 60.0, 35.0, 200.0),
+                    rule: FillRule::NonZero,
+                },
+                Item::Group { alpha: 0.5 },
+                draw((0.0, 0.0), (40.0, 280.0), 7.0),
+                show(
+                    picture((2, 2), vec![250, 0, 0, 0, 250, 0, 0, 0, 250, 9, 9, 9], None),
+                    [40.0, 0.0, 9.0, 260.0, 0.0, 3.0],
+                    0.5,
+                ),
+                Item::EndGroup,
+                Item::Unclip,
+                // Its end reaches the row 128, where a band starts.
+                draw((20.0, 120.0), (20.0, 125.0), 9.0),
+                draw((0.0, 250.5), (40.0, 270.0), 0.1),
+            ],
+            skipped: Default::default(),
+        };
+        let mut rasterizer = VelloCpu::default();
+        let whole = rasterizer.render(&list, 1.0).expect("small");
+        assert!(usize::from(whole.height) > 4 * MIN_BAND);
+        // So low that there is only one band.
+        for top in (0..300).step_by(50) {
+            let area = Area {
+                left: 0,
+                top,
+                width: 40,
+                height: 50,
+            };
+            let part = rasterizer.render_area(&list, 1.0, area).expect("small");
+            let start = top as usize * 40 * 4;
+            let expected = &whole.rgba[start..start + part.rgba.len()];
+            let difference = part.rgba.iter().zip(expected);
+            let most = difference.map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(most <= Some(1), "{most:?} from the row {top}");
+        }
     }
 }

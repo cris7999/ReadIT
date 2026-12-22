@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use vello_cpu::kurbo::{Affine, BezPath};
+use vello_cpu::kurbo::{Affine, BezPath, Rect, Shape as _};
 use vello_cpu::peniko::{ImageAlphaType, ImageQuality};
 use vello_cpu::{PixelMetadata, Pixmap};
 
@@ -32,14 +32,16 @@ pub(super) enum Source<'a> {
 pub(super) type PixmapKey = ((usize, [u32; 4]), u16, u16);
 
 impl Source<'_> {
-    pub(super) fn key(&self) -> (usize, [u32; 4]) {
-        match self {
+    /// Its key once it has this size.
+    pub(super) fn key(&self, (width, height): (u16, u16)) -> PixmapKey {
+        let source = match self {
             Source::Picture(picture) => (Arc::as_ptr(picture).addr(), [0; 4]),
             Source::Stencil(stencil, color) => {
                 let parts = [color.red, color.green, color.blue, color.alpha];
                 (Arc::as_ptr(stencil).addr(), parts.map(f32::to_bits))
             }
-        }
+        };
+        (source, width, height)
     }
 
     pub(super) fn size(&self) -> SourceSize {
@@ -171,6 +173,12 @@ impl Place {
                 ImageQuality::Medium
             },
         })
+    }
+
+    /// Whether some of it is in an image of this size.
+    pub(super) fn touches(&self, (width, height): (u16, u16)) -> bool {
+        let image = Rect::new(0.0, 0.0, width.into(), height.into());
+        self.outline.bounding_box().overlaps(image)
     }
 }
 

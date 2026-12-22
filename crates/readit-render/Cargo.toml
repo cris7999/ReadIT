@@ -18,6 +18,7 @@ hayro-jbig2.workspace = true
 hayro-jpeg2000.workspace = true
 skrifa.workspace = true
 unicode-normalization.workspace = true
+rayon.workspace = true
 vello_cpu.workspace = true
 zune-jpeg.workspace = true
 
