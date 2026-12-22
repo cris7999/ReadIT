@@ -123,6 +123,8 @@ impl Interpreter<'_> {
         resources: &Resources,
     ) -> bool {
         self.text_style_operator(operator, operands)
+            || self.font_operator(operator, operands, resources)
+            || self.text_object_operator(operator)
             || self.text_place_operator(operator, operands)
             || self.text_showing_operator(operator, operands, resources)
     }
@@ -135,13 +137,6 @@ impl Interpreter<'_> {
             b"TL" => &mut style.leading,
             b"Ts" => &mut style.rise,
             b"Tz" => &mut style.stretch,
-            b"Tr" => {
-                let mode = operands.last().and_then(number);
-                if let Some(mode) = mode.and_then(|mode| Mode::MODES.get(mode as usize)) {
-                    style.mode = *mode;
-                }
-                return true;
-            }
             _ => return false,
         };
         if let Some(new) = operands.last().and_then(number) {
@@ -151,12 +146,39 @@ impl Interpreter<'_> {
         true
     }
 
-    fn text_place_operator(&mut self, operator: &[u8], operands: &[Object]) -> bool {
+    fn font_operator(
+        &mut self,
+        operator: &[u8],
+        operands: &[Object],
+        resources: &Resources,
+    ) -> bool {
+        match (operator, operands) {
+            (b"Tf", [.., Object::Name(name), size]) => {
+                let size = number(size).unwrap_or(0.0);
+                self.set_font(resources.fonts.get(name), size);
+            }
+            (b"Tr", [.., mode]) => {
+                let mode = number(mode).and_then(|mode| Mode::MODES.get(mode as usize));
+                self.state.text.mode = mode.copied().unwrap_or(self.state.text.mode);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn text_object_operator(&mut self, operator: &[u8]) -> bool {
         match operator {
             b"BT" => self.text = TextObject::default(),
             b"ET" => self.end_text(),
             // At the start of a letter that is only a shape.
             b"d1" => self.keeps_color = true,
+            _ => return false,
+        }
+        true
+    }
+
+    fn text_place_operator(&mut self, operator: &[u8], operands: &[Object]) -> bool {
+        match operator {
             b"Td" | b"TD" => {
                 if let Some([x, y]) = last_numbers(operands) {
                     if operator == b"TD" {
@@ -200,11 +222,7 @@ impl Interpreter<'_> {
             b"Tj" | b"TJ" => {}
             b"'" => self.next_line(),
             b"\"" => {
-                if let [.., word, letter, _] = operands {
-                    let style = &mut self.state.text;
-                    style.word_space = number(word).unwrap_or(style.word_space);
-                    style.letter_space = number(letter).unwrap_or(style.letter_space);
-                }
+                self.set_spaces(operands);
                 self.next_line();
             }
             _ => return false,
@@ -219,6 +237,15 @@ impl Interpreter<'_> {
             None => {}
         }
         true
+    }
+
+    /// `word letter text`, as in the operator `"`.
+    fn set_spaces(&mut self, operands: &[Object]) {
+        if let [.., word, letter, _] = operands {
+            let style = &mut self.state.text;
+            style.word_space = number(word).unwrap_or(style.word_space);
+            style.letter_space = number(letter).unwrap_or(style.letter_space);
+        }
     }
 
     /// Shows a string, or moves back by a number.

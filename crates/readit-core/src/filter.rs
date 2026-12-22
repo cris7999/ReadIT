@@ -157,29 +157,34 @@ fn integer_entry(dict: &Dictionary, key: &str, default: i64, resolve: &Resolve) 
 
 /// Applies `filters` in order to `data`; see [`decode_within`].
 fn decode(data: &[u8], filters: &[Filter], budget: &mut usize) -> Result<Vec<u8>> {
-    let too_large = || Error::new(0, ErrorKind::DecodedTooLarge);
     let mut decoded = data.to_vec();
     for filter in filters {
-        decoded = match filter {
-            Filter::AsciiHex => {
-                let data = ascii::decode_hex(&decoded);
-                *budget = budget.checked_sub(data.len()).ok_or_else(too_large)?;
-                data
-            }
-            Filter::Ascii85 => {
-                let data = ascii::decode_85(&decoded, *budget).ok_or_else(too_large)?;
-                *budget -= data.len();
-                data
-            }
-            Filter::Flate(predictor) => {
-                let (data, outcome) = inflate(&decoded, *budget);
-                *budget -= data.len();
-                outcome?;
-                unpredict(data, *predictor)?
-            }
-        };
+        decoded = filter.decode(&decoded, budget)?;
     }
     Ok(decoded)
+}
+
+impl Filter {
+    fn decode(self, data: &[u8], budget: &mut usize) -> Result<Vec<u8>> {
+        match self {
+            Filter::AsciiHex => spend(Some(ascii::decode_hex(data)), budget),
+            Filter::Ascii85 => spend(ascii::decode_85(data, *budget), budget),
+            Filter::Flate(predictor) => {
+                let (data, outcome) = inflate(data, *budget);
+                *budget -= data.len();
+                outcome?;
+                unpredict(data, predictor)
+            }
+        }
+    }
+}
+
+/// Takes `data` from the budget, if it fits; `None` is data that does not.
+fn spend(data: Option<Vec<u8>>, budget: &mut usize) -> Result<Vec<u8>> {
+    let data = data.filter(|data| data.len() <= *budget);
+    let data = data.ok_or(Error::new(0, ErrorKind::DecodedTooLarge))?;
+    *budget -= data.len();
+    Ok(data)
 }
 
 /// The PNG predictor for `parms`, if its sizes are valid: Colors 1-32,
@@ -365,8 +370,13 @@ mod tests {
         for name in ["/ASCII85Decode", "/A85"] {
             assert_eq!(decoded(name, b"87cUR~>"), Ok(b"Hell".to_vec()), "{name}");
         }
-        let error = super::decode(b"zz", &[Filter::Ascii85], &mut 7).expect_err("too large");
-        assert_eq!(error.kind, ErrorKind::DecodedTooLarge);
+        for (filter, data) in [
+            (Filter::Ascii85, "zz"),
+            (Filter::AsciiHex, "0011223344556677"),
+        ] {
+            let error = super::decode(data.as_bytes(), &[filter], &mut 7).expect_err("too large");
+            assert_eq!(error.kind, ErrorKind::DecodedTooLarge);
+        }
     }
 
     #[test]

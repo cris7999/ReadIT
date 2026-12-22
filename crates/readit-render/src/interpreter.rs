@@ -176,9 +176,7 @@ impl<'a> Interpreter<'a> {
             || self.state_operator(operator, operands)
             || self.style_operator(operator, operands)
             || self.text_operator(operator, operands, resources)
-            || (self.keeps_color && is_color_operator(operator))
-            || self.device_color_operator(operator, operands)
-            || self.color_operator(operator, operands, resources)
+            || self.any_color_operator(operator, operands, resources)
             || self.resource_operator(operator, operands, resources)
             || self.skipped_operator(operator);
     }
@@ -463,6 +461,17 @@ impl<'a> Interpreter<'a> {
 
     // Colors.
 
+    fn any_color_operator(
+        &mut self,
+        operator: &[u8],
+        operands: &[Object],
+        resources: &Resources,
+    ) -> bool {
+        (self.keeps_color && is_color_operator(operator))
+            || self.device_color_operator(operator, operands)
+            || self.color_operator(operator, operands, resources)
+    }
+
     fn device_color_operator(&mut self, operator: &[u8], operands: &[Object]) -> bool {
         let (side, space) = match operator {
             b"g" => (Side::Fill, ColorSpace::Gray),
@@ -519,10 +528,8 @@ impl<'a> Interpreter<'a> {
         operands: &[Object],
         resources: &Resources,
     ) -> bool {
-        let (name, size) = match operands {
-            [.., Object::Name(name)] => (name, 0.0),
-            [.., Object::Name(name), size] => (name, number(size).unwrap_or(0.0)),
-            _ => return false,
+        let [.., Object::Name(name)] = operands else {
+            return false;
         };
         match operator {
             b"gs" => {
@@ -537,7 +544,7 @@ impl<'a> Interpreter<'a> {
                     self.draw_xobject(*id, resources);
                 }
             }
-            b"Tf" => self.set_font(resources.fonts.get(name), size),
+
             _ => return false,
         }
         true

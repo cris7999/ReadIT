@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use hayro_cmap::{BfString, CMap, CMapName, CidFamily, WritingMode, load_embedded};
 use readit_core::document::Document;
-use readit_core::object::{Dictionary, Name, Object};
+use readit_core::object::{Dictionary, Name, Object, Stream};
 
 use super::Letter;
 use super::names::usual_name;
@@ -139,8 +139,11 @@ fn read_cmap(doc: &Document, dict: &Dictionary, key: &str) -> Option<CMap> {
     if let Object::Name(name) = entry(doc, dict, key) {
         return named_cmap(CMapName::from_bytes(name.as_bytes()));
     }
-    let stream = doc.stream(dict.get(key)?).ok()??;
-    let data = doc.decode_stream(&stream).ok()?;
+    cmap_in_file(doc, &doc.stream(dict.get(key)?).ok()??)
+}
+
+fn cmap_in_file(doc: &Document, stream: &Stream) -> Option<CMap> {
+    let data = doc.decode_stream(stream).ok()?;
     let base = match entry(doc, &stream.dict, "UseCMap") {
         Object::Name(name) => named_cmap(CMapName::from_bytes(name.as_bytes())),
         _ => None,
@@ -187,11 +190,7 @@ impl Glyphs {
         match self {
             Glyphs::Own => program.by_cid(cid),
             Glyphs::Same => Some(GlyphId(cid)),
-            Glyphs::Mapped(map) => {
-                let start = usize::try_from(cid).ok()?.checked_mul(2)?;
-                let glyph = map.get(start..)?.first_chunk()?;
-                Some(GlyphId(u16::from_be_bytes(*glyph).into()))
-            }
+            Glyphs::Mapped(map) => mapped_glyph(map, cid),
             Glyphs::Characters(characters) => match characters.get(code, cid) {
                 Some(character) => program.by_char(character),
                 None if characters.are_glyphs => program.by_name(usual_name(cid)?),
@@ -199,6 +198,12 @@ impl Glyphs {
             },
         }
     }
+}
+
+fn mapped_glyph(map: &[u8], cid: u32) -> Option<GlyphId> {
+    let start = usize::try_from(cid).ok()?.checked_mul(2)?;
+    let glyph = map.get(start..)?.first_chunk()?;
+    Some(GlyphId(u16::from_be_bytes(*glyph).into()))
 }
 
 impl Characters {
@@ -271,7 +276,9 @@ impl<const N: usize> Metrics<N> {
             Object::Array(items) => items.as_slice(),
             _ => &[],
         };
-        let mut items = items.iter().map(|item| doc.resolve(item).ok());
+        let mut items = items
+            .iter()
+            .map(|item| doc.resolve(item).unwrap_or(Object::Null));
         while let Some((first, range)) = next_range(doc, &mut items) {
             ranges.insert(first, range);
         }
@@ -290,18 +297,16 @@ impl<const N: usize> Metrics<N> {
 
 fn next_range<const N: usize>(
     doc: &Document,
-    items: &mut impl Iterator<Item = Option<Object>>,
+    items: &mut impl Iterator<Item = Object>,
 ) -> Option<(u32, Range<N>)> {
-    let first = cid(&items.next()??)?;
-    let second = items.next()??;
+    let first = cid(&items.next()?)?;
+    let second = items.next()?;
     if let Object::Array(_) = second {
         let numbers = number_array(doc, &second)?;
         return Some((first, Range::Each(numbers.as_chunks().0.to_vec())));
     }
-    let mut values = [0.0; N];
-    for value in &mut values {
-        *value = number(&items.next()??)?;
-    }
+    let values: Option<Vec<f64>> = items.take(N).map(|item| number(&item)).collect();
+    let values = values?.try_into().ok()?;
     Some((first, Range::Alike(cid(&second)?, values)))
 }
 
