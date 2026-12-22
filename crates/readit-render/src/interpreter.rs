@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use readit_core::annotations::appearances;
 use readit_core::content::Content;
 use readit_core::document::Document;
 use readit_core::error::Result;
@@ -13,7 +14,7 @@ use readit_core::page::{Page, Rect, Rotation};
 
 use crate::color::ColorSpace;
 use crate::dict::{entry, number, number_array};
-use crate::display_list::{Color, DisplayList, FillRule, Item, Shape, Skipped};
+use crate::display_list::{Blend, Color, DisplayList, FillRule, Item, Shape, Skipped};
 use crate::font::{Font, Meanings};
 use crate::geometry::{Matrix, Path, Point};
 use crate::image::{Image, read_ahead};
@@ -91,6 +92,9 @@ fn run_page<'a>(
     interpreter.reader = reader;
     interpreter.run(&content, &resources);
     interpreter.close_clips(0);
+    if interpreter.reader.is_none() {
+        interpreter.draw_annotations(page, matrix);
+    }
     Ok(interpreter)
 }
 
@@ -123,6 +127,16 @@ fn page_space(page: &Page) -> (f64, f64, Matrix) {
         Rotation::Deg90 => (height, width, Matrix([0.0, 1.0, 1.0, 0.0, -bottom, -left])),
         Rotation::Deg180 => (width, height, Matrix([-1.0, 0.0, 0.0, 1.0, right, -bottom])),
         Rotation::Deg270 => (height, width, Matrix([0.0, -1.0, -1.0, 0.0, top, right])),
+    }
+}
+
+/// Undoes the rotation of a page around `corner`.
+fn turn_back(rotation: Rotation, Point { x, y }: Point) -> Matrix {
+    match rotation {
+        Rotation::Deg0 => Matrix::IDENTITY,
+        Rotation::Deg90 => Matrix([0.0, 1.0, -1.0, 0.0, x + y, y - x]),
+        Rotation::Deg180 => Matrix([-1.0, 0.0, 0.0, -1.0, 2.0 * x, 2.0 * y]),
+        Rotation::Deg270 => Matrix([0.0, -1.0, 1.0, 0.0, x - y, x + y]),
     }
 }
 
@@ -718,11 +732,48 @@ impl<'a> Interpreter<'a> {
         self.open_forms.pop();
     }
 
+    /// Draws what is over `page`, whose content has ended.
+    fn draw_annotations(&mut self, page: &Page, matrix: Matrix) {
+        let resources = Resources::read(self.doc, &self.layers, &Dictionary::new());
+        for annotation in appearances(self.doc, page) {
+            let layer = annotation.layer.as_ref();
+            if layer.is_some_and(|layer| !self.layers.shows(self.doc, layer)) {
+                continue;
+            }
+            let XObject::Form(form) = self.xobject(annotation.form, &resources) else {
+                continue;
+            };
+            let Some(place) = form.fit(&annotation.area) else {
+                continue;
+            };
+            // The content may have left it in any way.
+            self.state = State::new(matrix);
+            if annotation.is_upright {
+                let corner = Point::new(annotation.area.left(), annotation.area.top());
+                self.concatenate(turn_back(page.rotation, corner));
+            }
+            self.concatenate(place);
+            if annotation.is_highlight {
+                self.push(Item::Group {
+                    alpha: 1.0,
+                    blend: Blend::Multiply,
+                });
+            }
+            self.nest(annotation.form, |inner| inner.draw_form(&form, &resources));
+            if annotation.is_highlight {
+                self.push(Item::EndGroup);
+            }
+        }
+    }
+
     fn draw_form(&mut self, form: &Form, outer: &Resources) {
         let alpha = self.state.fill.alpha;
         let group = form.is_group && alpha < 1.0;
         if group {
-            self.push(Item::Group { alpha });
+            self.push(Item::Group {
+                alpha,
+                blend: Blend::Normal,
+            });
         }
         self.save();
         if form.is_group {
@@ -797,7 +848,7 @@ fn is_normal_blend(mode: &Object) -> bool {
 pub(crate) mod tests {
     use super::*;
     use crate::display_list::{
-        Color, FillRule, Item, LineCap, LineJoin, Shape, Skipped, StrokeStyle,
+        Blend, Color, FillRule, Item, LineCap, LineJoin, Shape, Skipped, StrokeStyle,
     };
     use crate::geometry::Segment;
     use readit_core::test_pdf::pdf;
@@ -890,7 +941,10 @@ pub(crate) mod tests {
                 )
             }
             Item::Unclip => "unclip".into(),
-            Item::Group { alpha } => format!("group {alpha}"),
+            Item::Group { alpha, blend } => match blend {
+                Blend::Normal => format!("group {alpha}"),
+                Blend::Multiply => format!("group {alpha} multiply"),
+            },
             Item::EndGroup => "end".into(),
         }
     }
@@ -1272,6 +1326,59 @@ pub(crate) mod tests {
                 "fill 0,0,0,0.5 M1,199",
             ]
         );
+    }
+
+    #[test]
+    fn annotations_are_drawn_over_the_page_in_their_place() {
+        // Turned to the left, its box goes from (-4, 0) to (0, 2).
+        let form = "/Subtype /Form /BBox [0 0 2 4] /Matrix [0 1 -1 0 0 0]";
+        let form = stream(form, "0 0 m 2 4 l S");
+        let page = "/Annots [<< /Subtype /Stamp /Rect [10 100 50 120] /AP << /N 5 0 R >> >> \
+            << /Subtype /Highlight /Rect [10 100 50 120] /AP << /N 5 0 R >> /OC 6 0 R >>]";
+        // What the content leaves does not matter.
+        let content = "1 1 m f 5 0 0 5 9 9 cm 1 0 0 RG";
+        let layer = "<< /Type /OCG >>";
+        let list = draw_page(page, content, &[&form, layer]);
+        let drawing = [
+            "clip M50,100 L50,80 L10,80 L10,100 Z",
+            "stroke 0,0,0,1 M50,100 L10,80",
+            "unclip",
+        ];
+        let mut expected = vec!["fill 0,0,0,1 M1,199"];
+        expected.extend(drawing);
+        expected.push("group 1 multiply");
+        expected.extend(drawing);
+        expected.push("end");
+        assert_eq!(sketch(&list), expected);
+        let hidden = "<< /Type /Catalog /Pages 2 0 R /OCProperties << /D << /OFF [6 0 R] >> >> >>";
+        let list = draw_file(hidden, page, content, &[&form, layer]);
+        assert_eq!(sketch(&list), expected[..4]);
+        // They are not part of the text.
+        let doc = page_document(page, content, &[&form, layer]);
+        let pages = doc.pages().expect("pages");
+        assert!(page_text(&doc, &pages[0]).is_ok());
+    }
+
+    #[test]
+    fn an_annotation_may_stay_upright_in_a_turned_page() {
+        let form = stream("/Subtype /Form /BBox [0 0 20 10]", "0 0 m 20 10 l S");
+        for (degrees, corner) in [
+            (0, "50,90"),
+            (90, "110,50"),
+            (180, "50,110"),
+            (270, "90,50"),
+        ] {
+            let page = format!(
+                "/Rotate {degrees} /Annots [<< /Subtype /Text /F 16 /Rect [50 100 70 110] \
+                 /AP << /N 5 0 R >> >>]"
+            );
+            let list = draw_page(&page, "", &[&form]);
+            let (x, y) = corner.split_once(',').expect("two numbers");
+            let (x, y): (f64, f64) = (x.parse().expect("x"), y.parse().expect("y"));
+            // From its bottom left corner to its top right one.
+            let line = format!("stroke 0,0,0,1 M{x},{} L{},{y}", y + 10.0, x + 20.0);
+            assert_eq!(sketch(&list)[1], line, "{degrees}");
+        }
     }
 
     #[test]

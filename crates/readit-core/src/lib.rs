@@ -3,6 +3,7 @@
 //! This crate knows nothing about windows or graphics. Untrusted bytes are
 //! parsed once at its boundary; everything inside works on validated types.
 
+pub mod annotations;
 mod ascii;
 pub mod content;
 pub mod document;

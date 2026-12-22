@@ -62,8 +62,17 @@ pub enum Item {
     /// with clips.
     Group {
         alpha: f32,
+        blend: Blend,
     },
     EndGroup,
+}
+
+/// How a group mixes with what is below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blend {
+    Normal,
+    /// Darkens it, as ink does on paper.
+    Multiply,
 }
 
 /// A path in its own coordinates and how they map to the page. They are kept

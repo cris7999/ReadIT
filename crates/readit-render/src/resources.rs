@@ -12,7 +12,7 @@ use readit_core::page::Rect;
 use crate::color::ColorSpace;
 use crate::dict::{entry, number_array, sub_dictionary};
 use crate::font::Font;
-use crate::geometry::Matrix;
+use crate::geometry::{Matrix, Point};
 use crate::image::Image;
 use crate::layers::Layers;
 
@@ -142,6 +142,34 @@ impl XObject {
 }
 
 impl Form {
+    /// The matrix that takes the box of the form to `area`
+    /// (ISO 32000-2 §12.5.5). `None` if the box is missing or flat.
+    pub(crate) fn fit(&self, area: &Rect) -> Option<Matrix> {
+        let bbox = self.bbox?;
+        let corner = |x, y| self.matrix.apply(Point::new(x, y));
+        let corners = [
+            corner(bbox.left(), bbox.bottom()),
+            corner(bbox.right(), bbox.bottom()),
+            corner(bbox.right(), bbox.top()),
+            corner(bbox.left(), bbox.top()),
+        ];
+        let least = |of: fn(&Point) -> f64| corners.iter().map(of).fold(f64::INFINITY, f64::min);
+        let most = |of: fn(&Point) -> f64| corners.iter().map(of).fold(-f64::INFINITY, f64::max);
+        let from = Rect::from_corners(
+            least(|corner| corner.x),
+            least(|corner| corner.y),
+            most(|corner| corner.x),
+            most(|corner| corner.y),
+        )?;
+        let (x, y) = (area.width() / from.width(), area.height() / from.height());
+        let (left, bottom) = (
+            area.left() - from.left() * x,
+            area.bottom() - from.bottom() * y,
+        );
+        let matrix = Matrix([x, 0.0, 0.0, y, left, bottom]);
+        matrix.is_finite().then_some(matrix)
+    }
+
     fn read(doc: &Document, layers: &Layers, stream: &Stream) -> Option<Self> {
         let content = doc.decode_stream(stream).ok()?;
         let numbers = |key| number_array(doc, &entry(doc, &stream.dict, key));

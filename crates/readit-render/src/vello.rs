@@ -9,14 +9,14 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect, Shape as _, Stroke};
-use vello_cpu::peniko::{Fill, ImageSampler};
+use vello_cpu::peniko::{Fill, ImageSampler, Mix};
 use vello_cpu::{
     ImageSource, Pixmap, PixmapMut, RasterizerSettings, RenderContext, ResetOptions, Resources,
     TargetInit,
 };
 
 use crate::display_list::{
-    Color, DisplayList, FillRule, Item, LineCap, LineJoin, Shape, StrokeStyle,
+    Blend, Color, DisplayList, FillRule, Item, LineCap, LineJoin, Shape, StrokeStyle,
 };
 use crate::geometry::{Matrix, Path, Point, Segment};
 use crate::rasterizer::{Area, Image, ImageTooLarge, Rasterizer};
@@ -187,7 +187,14 @@ impl Band {
                 context.push_clip_path(outline);
             }
             Action::Unclip => context.pop_clip(),
-            Action::Group { alpha } => context.push_opacity_layer(*alpha),
+            Action::Group {
+                alpha,
+                blend: Blend::Normal,
+            } => context.push_opacity_layer(*alpha),
+            Action::Group {
+                alpha,
+                blend: Blend::Multiply,
+            } => context.push_layer(None, Some(Mix::Multiply.into()), Some(*alpha), None, None),
             Action::EndGroup => context.pop_layer(),
         }
     }
@@ -241,6 +248,7 @@ enum Action {
     Unclip,
     Group {
         alpha: f32,
+        blend: Blend,
     },
     EndGroup,
 }
@@ -336,7 +344,13 @@ impl Plan {
                 (bounds, action)
             }
             Item::Unclip => (None, Action::Unclip),
-            Item::Group { alpha } => (None, Action::Group { alpha: *alpha }),
+            Item::Group { alpha, blend } => (
+                None,
+                Action::Group {
+                    alpha: *alpha,
+                    blend: *blend,
+                },
+            ),
             Item::EndGroup => (None, Action::EndGroup),
         };
         Some(Step { bounds, action })
@@ -824,7 +838,10 @@ mod tests {
                 shape: rect(0.0, 0.0, 20.0, 5.0),
                 rule: FillRule::NonZero,
             },
-            Item::Group { alpha: 0.5 },
+            Item::Group {
+                alpha: 0.5,
+                blend: Blend::Normal,
+            },
         ];
         items.extend(overlapped(BLACK));
         items.extend([Item::EndGroup, Item::Unclip]);
@@ -832,6 +849,29 @@ mod tests {
         assert_near(pixel(&image, 1, 1), [128; 3]);
         assert_near(pixel(&image, 5, 1), [128; 3]);
         assert_eq!(pixel(&image, 5, 5), WHITE_PIXEL);
+    }
+
+    #[test]
+    fn a_group_can_darken_what_is_below() {
+        let color = |red, green, blue| Color {
+            red,
+            green,
+            blue,
+            alpha: 1.0,
+        };
+        let items = vec![
+            fill(rect(0.0, 0.0, 5.0, 20.0), BLACK),
+            Item::Group {
+                alpha: 1.0,
+                blend: Blend::Multiply,
+            },
+            fill(rect(0.0, 0.0, 10.0, 10.0), color(1.0, 1.0, 0.0)),
+            Item::EndGroup,
+        ];
+        let image = render(items, 1.0);
+        assert_eq!(pixel(&image, 2, 2), BLACK_PIXEL);
+        assert_near(pixel(&image, 7, 2), [255, 255, 0]);
+        assert_eq!(pixel(&image, 15, 2), WHITE_PIXEL);
     }
 
     #[test]
@@ -1281,7 +1321,10 @@ mod tests {
                     shape: rect(5.0, 60.0, 35.0, 200.0),
                     rule: FillRule::NonZero,
                 },
-                Item::Group { alpha: 0.5 },
+                Item::Group {
+                    alpha: 0.5,
+                    blend: Blend::Normal,
+                },
                 draw((0.0, 0.0), (40.0, 280.0), 7.0),
                 show(
                     picture((2, 2), vec![250, 0, 0, 0, 250, 0, 0, 0, 250, 9, 9, 9], None),

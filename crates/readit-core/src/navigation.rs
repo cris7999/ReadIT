@@ -5,6 +5,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
+use crate::annotations::{HIDDEN, annotations, flags};
 use crate::document::Document;
 use crate::lookup::{entry, sub_dictionary};
 use crate::object::{Dictionary, Object, ObjectId};
@@ -14,8 +15,6 @@ use crate::page_tree::rect;
 /// Most headings, names or links read, so that a hostile file cannot fill
 /// the memory.
 const MAX_ENTRIES: usize = 200_000;
-/// Bit of `/F` in an annotation: it is not shown.
-const HIDDEN: i64 = 1 << 1;
 
 /// Where a link or a heading leads.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,31 +104,20 @@ impl Navigator {
 
     /// The links of `page`, from the lowest to the highest.
     pub fn links(&self, doc: &Document, page: &Page) -> Vec<Link> {
-        let Object::Dictionary(dict) = resolve(doc, &Object::Reference(page.id)) else {
-            return Vec::new();
-        };
-        let Object::Array(annotations) = entry(doc, &dict, "Annots") else {
-            return Vec::new();
-        };
-        let annotations = annotations.iter().take(MAX_ENTRIES);
+        let annotations = annotations(doc, page).into_iter();
         annotations
-            .filter_map(|annotation| self.link(doc, annotation))
+            .filter_map(|annotation| self.link(doc, &annotation))
             .collect()
     }
 
-    fn link(&self, doc: &Document, annotation: &Object) -> Option<Link> {
-        let Object::Dictionary(dict) = resolve(doc, annotation) else {
-            return None;
-        };
-        if !is_name(&entry(doc, &dict, "Subtype"), b"Link") {
-            return None;
-        }
-        if matches!(entry(doc, &dict, "F"), Object::Integer(flags) if flags & HIDDEN != 0) {
+    fn link(&self, doc: &Document, dict: &Dictionary) -> Option<Link> {
+        let is_link = is_name(&entry(doc, dict, "Subtype"), b"Link");
+        if !is_link || flags(doc, dict) & HIDDEN != 0 {
             return None;
         }
         Some(Link {
             area: rect(doc, dict.get("Rect")?).ok()??,
-            target: self.target(doc, &dict)?,
+            target: self.target(doc, dict)?,
         })
     }
 
