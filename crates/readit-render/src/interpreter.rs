@@ -298,18 +298,19 @@ impl<'a> Interpreter<'a> {
 
     /// The color to paint with, noting down what is not exact.
     pub(crate) fn visible_color(&mut self, side: Side) -> Option<Color> {
-        let ink = *self.state.ink(side);
+        let ink = self.state.ink(side);
         let Some(color) = ink.color else {
             self.skipped.insert(Skipped::Patterns);
             return None;
         };
+        let color = Color {
+            alpha: ink.alpha,
+            ..color
+        };
         if ink.space.is_approximate() {
             self.skipped.insert(Skipped::Colors);
         }
-        Some(Color {
-            alpha: ink.alpha,
-            ..color
-        })
+        Some(color)
     }
 
     pub(crate) fn clip(&mut self, shape: Shape, rule: FillRule) {
@@ -484,7 +485,7 @@ impl<'a> Interpreter<'a> {
         };
         self.state
             .ink(side)
-            .set_components(space, &numbers(operands));
+            .set_components(&space, &numbers(operands));
         true
     }
 
@@ -516,7 +517,8 @@ impl<'a> Interpreter<'a> {
         if let [.., Object::Name(_)] = operands {
             ink.set_space(ColorSpace::Pattern);
         } else {
-            ink.set_components(ink.space, &numbers(operands));
+            let space = ink.space.clone();
+            ink.set_components(&space, &numbers(operands));
         }
     }
 

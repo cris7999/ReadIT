@@ -90,7 +90,7 @@ pub(crate) enum Side {
     Stroke,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Ink {
     pub(crate) space: ColorSpace,
     /// `None` is a pattern.
@@ -110,14 +110,14 @@ impl Default for Ink {
 
 impl Ink {
     pub(crate) fn set_space(&mut self, space: ColorSpace) {
-        self.space = space;
         self.color = space.initial_color();
+        self.space = space;
     }
 
     /// Changes the color, unless there are too few `components`.
-    pub(crate) fn set_components(&mut self, space: ColorSpace, components: &[f64]) {
+    pub(crate) fn set_components(&mut self, space: &ColorSpace, components: &[f64]) {
         if let Some(color) = space.color(components) {
-            self.space = space;
+            self.space = space.clone();
             self.color = Some(color);
         }
     }

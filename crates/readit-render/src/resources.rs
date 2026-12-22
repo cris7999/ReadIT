@@ -59,7 +59,7 @@ impl Resources {
     pub(crate) fn color_space(&self, name: &Name) -> ColorSpace {
         self.color_spaces
             .get(name)
-            .copied()
+            .cloned()
             .unwrap_or_else(|| ColorSpace::named(name.as_bytes()))
     }
 }
