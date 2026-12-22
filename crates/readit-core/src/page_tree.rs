@@ -110,12 +110,16 @@ fn own_rotation(doc: &Document, id: ObjectId, node: &Dictionary) -> Result<Optio
         .ok_or_else(|| doc.error_at(id, ErrorKind::InvalidPage))
 }
 
-/// A rectangle written as an array of four numbers, or `None`.
+/// A rectangle written as an array of four numbers (or references to
+/// them), or `None`.
 fn rect(doc: &Document, object: &Object) -> Result<Option<Rect>> {
     let Object::Array(items) = doc.resolve(object)? else {
         return Ok(None);
     };
-    let numbers: Option<Vec<f64>> = items.iter().map(number).collect();
+    let numbers = items
+        .iter()
+        .map(|item| Ok(number(&doc.resolve(item)?)))
+        .collect::<Result<Option<Vec<f64>>>>()?;
     Ok(match numbers.as_deref() {
         Some(&[x0, y0, x1, y1]) => Rect::from_corners(x0, y0, x1, y1),
         _ => None,
@@ -298,6 +302,17 @@ mod tests {
             let objects = [CATALOG, "<< /Type /Pages /Kids [3 0 R] >>", page];
             assert_eq!(error(&objects), ErrorKind::InvalidPage, "{page}");
         }
+    }
+
+    #[test]
+    fn the_numbers_of_a_box_may_be_references() {
+        let pages = pages(&[
+            CATALOG,
+            "<< /Type /Pages /Kids [3 0 R] >>",
+            "<< /Type /Page /MediaBox [0 0 4 0 R 200] >>",
+            "100",
+        ]);
+        assert_eq!(pages[0].media_box, rect(0.0, 0.0, 100.0, 200.0));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
 use crate::lexer::{Lexer, Token};
-use crate::object::{Dictionary, IndirectValue, Object, Stream};
+use crate::object::{Dictionary, IndirectValue, Name, Object, Stream};
 use crate::parser::{Parser, parse_indirect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,16 +48,32 @@ pub(crate) fn load_xref(bytes: &[u8]) -> Result<Xref> {
         entries: HashMap::new(),
     };
     let mut next = Some(start_xref(bytes)?);
-    let mut newest_trailer = None;
+    let mut newest_trailer: Option<Dictionary> = None;
     while let Some(offset) = next {
         let trailer = chain.load(offset)?;
         next = offset_entry(&trailer, "Prev", offset)?;
-        newest_trailer.get_or_insert(trailer);
+        match &mut newest_trailer {
+            Some(newest) => complete_trailer(newest, &trailer),
+            None => newest_trailer = Some(trailer),
+        }
     }
     Ok(Xref {
         entries: chain.entries,
         trailer: newest_trailer.unwrap_or_default(),
     })
+}
+
+/// Trailer entries about the whole document. An update must repeat them,
+/// but real files forget to.
+const DOCUMENT_ENTRIES: [&str; 4] = ["Root", "Info", "Encrypt", "ID"];
+
+/// Gives `newest` the document entries it lacks, from the `older` trailer.
+fn complete_trailer(newest: &mut Dictionary, older: &Dictionary) {
+    for key in DOCUMENT_ENTRIES {
+        if let (None, Some(value)) = (newest.get(key), older.get(key)) {
+            newest.insert(Name::from(key), value.clone());
+        }
+    }
 }
 
 /// The xref sections read so far, newest first, and where they were.
@@ -307,10 +323,15 @@ fn read_subsection(
 fn table_row(lexer: &mut Lexer<'_>) -> Result<XrefEntry> {
     let start = lexer.pos();
     let invalid = || Error::new(start, ErrorKind::InvalidXref);
-    let offset = usize::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
-    let generation = u16::try_from(expect_integer(lexer)?).map_err(|_| invalid())?;
+    let offset = expect_integer(lexer)?;
+    let generation = expect_integer(lexer)?;
     match lexer.next_token() {
-        Ok(Some(Token::Keyword(b"n"))) => Ok(XrefEntry::InUse { offset, generation }),
+        Ok(Some(Token::Keyword(b"n"))) => Ok(XrefEntry::InUse {
+            offset: usize::try_from(offset).map_err(|_| invalid())?,
+            generation: u16::try_from(generation).map_err(|_| invalid())?,
+        }),
+        // Nothing uses the numbers of a free row, and many files write a
+        // generation of 65536, which is out of range.
         Ok(Some(Token::Keyword(b"f"))) => Ok(XrefEntry::Free),
         _ => Err(invalid()),
     }
@@ -325,9 +346,10 @@ fn expect_integer(lexer: &mut Lexer<'_>) -> Result<i64> {
 }
 
 /// The offset in `key` of a trailer (`/Prev`, `/XRefStm`), if it has one.
+/// Some files write 0, where the header is, to say there is none.
 fn offset_entry(trailer: &Dictionary, key: &str, section: usize) -> Result<Option<usize>> {
     match trailer.get(key) {
-        None => Ok(None),
+        None | Some(Object::Integer(0)) => Ok(None),
         Some(Object::Integer(n)) => usize::try_from(*n)
             .map(Some)
             .map_err(|_| Error::new(section, ErrorKind::InvalidXref)),
@@ -339,7 +361,7 @@ fn offset_entry(trailer: &Dictionary, key: &str, section: usize) -> Result<Optio
 mod tests {
     use super::*;
     use crate::object::ObjectId;
-    use crate::test_pdf::{modern_pdf, offset_of, pdf, raw_xref_stream, update};
+    use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, raw_xref_stream, update};
 
     fn kind(bytes: &[u8]) -> ErrorKind {
         load_xref(bytes).expect_err("should fail").kind
@@ -432,7 +454,7 @@ mod tests {
             ),
             (
                 "generation does not fit",
-                "xref\n0 1\n0000000000 70000 f\ntrailer\n<< >>".to_string(),
+                "xref\n0 1\n0000000000 65536 n\ntrailer\n<< >>".to_string(),
             ),
             (
                 "negative /Prev",
@@ -466,9 +488,23 @@ mod tests {
 
     #[test]
     fn prev_chain_that_loops_is_rejected() {
-        let bytes =
-            b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Prev 0 >>\nstartxref\n0\n%%EOF";
+        let bytes = b"\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Prev 1 >>\nstartxref\n1\n%%EOF";
         assert_eq!(kind(bytes), ErrorKind::XrefLoop);
+    }
+
+    #[test]
+    fn the_numbers_of_a_free_row_do_not_matter() {
+        let section = "xref\n0 2\n0000000000 65536 f \n-1 -1 f\ntrailer\n<< >>";
+        let xref = load_xref(&only_section(section)).expect("should load");
+        assert_eq!(xref.get(0), Some(XrefEntry::Free));
+        assert_eq!(xref.get(1), Some(XrefEntry::Free));
+    }
+
+    #[test]
+    fn prev_0_means_there_is_no_older_section() {
+        let bytes = pdf_with_trailer(&["(one)"], "/Prev 0");
+        let xref = load_xref(&bytes).expect("should load");
+        assert_eq!(xref.get(1), in_use(offset_of(&bytes, b"1 0 obj")));
     }
 
     fn in_use(offset: usize) -> Option<XrefEntry> {

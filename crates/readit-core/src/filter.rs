@@ -1,6 +1,10 @@
 //! Stream filters: turn the raw bytes of a stream into its data (ISO 32000-2 §7.4).
 
-use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::inflate_flags::{
+    TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+};
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dictionary, Object, Stream};
@@ -240,14 +244,30 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
+/// Data cut short, or whose checksum is wrong, gives what could be decoded,
+/// as other readers do; data that decodes to nothing or is corrupt fails.
 fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
-    decompress_to_vec_zlib_with_limit(data, max_output).map_err(|error| {
-        let kind = match error.status {
-            TINFLStatus::HasMoreOutput => ErrorKind::DecodedTooLarge,
-            _ => ErrorKind::InvalidFlate,
-        };
-        Error::new(0, kind)
-    })
+    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER + TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let mut state = Box::<DecompressorOxide>::default();
+    let mut out = vec![0; data.len().saturating_mul(2).min(max_output)];
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let (status, consumed, produced) =
+            decompress(&mut state, &data[read..], &mut out, written, flags);
+        read += consumed;
+        written += produced;
+        match status {
+            TINFLStatus::HasMoreOutput if out.len() < max_output => {
+                out.resize(out.len().saturating_mul(2).min(max_output), 0);
+            }
+            TINFLStatus::HasMoreOutput => return Err(Error::new(0, ErrorKind::DecodedTooLarge)),
+            TINFLStatus::Done | TINFLStatus::Adler32Mismatch => break,
+            TINFLStatus::FailedCannotMakeProgress if written > 0 => break,
+            _ => return Err(Error::new(0, ErrorKind::InvalidFlate)),
+        }
+    }
+    out.truncate(written);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -284,6 +304,31 @@ mod tests {
             decode(&twice, &[FLATE, FLATE], MAX_DECODED),
             Ok(data.to_vec())
         );
+    }
+
+    #[test]
+    fn flate_data_cut_short_keeps_what_was_decoded() {
+        // Longer than twice its compressed size, so the output buffer grows.
+        let data: Vec<u8> = (0..2000u32).map(|i| (i % 7) as u8).collect();
+        let whole = zlib(&data);
+        let no_checksum = &whole[..whole.len() - 4];
+        assert_eq!(decode(no_checksum, &[FLATE], MAX_DECODED), Ok(data.clone()));
+        let mut wrong_checksum = whole.clone();
+        *wrong_checksum.last_mut().expect("not empty") ^= 1;
+        assert_eq!(
+            decode(&wrong_checksum, &[FLATE], MAX_DECODED),
+            Ok(data.clone())
+        );
+        let half = decode(&whole[..whole.len() - 7], &[FLATE], MAX_DECODED).expect("partial");
+        assert!(!half.is_empty() && data.starts_with(&half), "{half:?}");
+    }
+
+    #[test]
+    fn flate_data_without_any_output_is_rejected() {
+        for data in [&b""[..], &zlib(b"data")[..2]] {
+            let error = decode(data, &[FLATE], MAX_DECODED).expect_err("nothing decoded");
+            assert_eq!(error.kind, ErrorKind::InvalidFlate);
+        }
     }
 
     #[test]
