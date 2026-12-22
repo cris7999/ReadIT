@@ -335,14 +335,7 @@ impl Interpreter<'_> {
             return;
         }
         let stretch = letter.stretch;
-        let place = Matrix([
-            stretch,
-            0.0,
-            0.0,
-            1.0,
-            -letter.origin.x,
-            -letter.origin.y,
-        ]);
+        let place = Matrix([stretch, 0.0, 0.0, 1.0, -letter.origin.x, -letter.origin.y]);
         let place = place.then(&self.letter_matrix());
         let transform = place.then(&self.state.matrix);
         if !transform.is_finite() {
