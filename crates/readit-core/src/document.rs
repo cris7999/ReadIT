@@ -3,7 +3,7 @@
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
 use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
-use crate::object_stream::packed_object;
+use crate::object_stream::{ObjectStream, ObjectStreams};
 use crate::page::Page;
 use crate::page_tree::collect_pages;
 use crate::parser::parse_indirect;
@@ -32,6 +32,7 @@ pub struct Document {
     bytes: Vec<u8>,
     version: Version,
     xref: Xref,
+    object_streams: ObjectStreams,
 }
 
 impl Document {
@@ -43,6 +44,7 @@ impl Document {
             bytes,
             version,
             xref,
+            object_streams: ObjectStreams::new(filter::MAX_DECODED),
         })
     }
 
@@ -59,11 +61,23 @@ impl Document {
     /// (missing, free, or another generation): the PDF rules read that as `null`.
     pub fn get(&self, id: ObjectId) -> Result<Option<IndirectValue>> {
         match self.xref.get(id.number) {
+            Some(XrefEntry::Compressed { stream, index }) if id.generation == 0 => {
+                self.packed(id.number, stream, index).map(Some)
+            }
+            Some(XrefEntry::Compressed { .. }) => Ok(None),
+            _ => self.get_unpacked(id),
+        }
+    }
+
+    /// Like `get`, for what reading an object stream needs. Another packed
+    /// object is an error: it could need that same stream, without end.
+    fn get_unpacked(&self, id: ObjectId) -> Result<Option<IndirectValue>> {
+        match self.xref.get(id.number) {
             Some(XrefEntry::InUse { offset, generation }) if generation == id.generation => {
                 self.parse_at(id, offset).map(Some)
             }
-            Some(XrefEntry::Compressed { stream, index }) if id.generation == 0 => {
-                self.packed(id.number, stream, index).map(Some)
+            Some(XrefEntry::Compressed { .. }) => {
+                Err(Error::new(0, ErrorKind::InvalidObjectStream))
             }
             _ => Ok(None),
         }
@@ -77,32 +91,45 @@ impl Document {
         Ok(value)
     }
 
-    /// Object `number`, packed as object `index` of object stream `stream`,
-    /// which must itself be an ordinary (not packed) stream object.
+    /// Object `number`, packed as object `index` of object stream `stream`.
     fn packed(&self, number: u32, stream: u32, index: u32) -> Result<IndirectValue> {
-        let invalid = || Error::new(0, ErrorKind::InvalidObjectStream);
-        let Some(XrefEntry::InUse { offset, generation }) = self.xref.get(stream) else {
-            return Err(invalid());
+        self.object_streams
+            .get_or_load(stream, || self.object_stream(stream))?
+            .object(number, index)
+            .map(IndirectValue::Object)
+    }
+
+    /// Object stream `number`, which must itself be an ordinary (not packed)
+    /// stream object.
+    fn object_stream(&self, number: u32) -> Result<ObjectStream> {
+        let id = ObjectId::new(number, 0);
+        let Some(IndirectValue::Stream(stream)) = self.get_unpacked(id)? else {
+            return Err(Error::new(0, ErrorKind::InvalidObjectStream));
         };
-        let IndirectValue::Stream(stream) =
-            self.parse_at(ObjectId::new(stream, generation), offset)?
-        else {
-            return Err(invalid());
-        };
-        let data = self.decode_stream(&stream)?;
-        packed_object(&stream.dict, &data, number, index).map(IndirectValue::Object)
+        let resolve = |object: &Object| self.resolve_with(object, |id| self.get_unpacked(id));
+        let data = filter::decode_stream(&stream, &resolve)?;
+        ObjectStream::new(&stream.dict, data)
     }
 
     /// `object` itself, or what its chain of references points to. A missing
     /// object reads as `null`. Streams are rejected: use them where a stream
     /// is expected.
     pub fn resolve(&self, object: &Object) -> Result<Object> {
+        self.resolve_with(object, |id| self.get(id))
+    }
+
+    /// `resolve`, reading each object with `get`.
+    fn resolve_with(
+        &self,
+        object: &Object,
+        get: impl Fn(ObjectId) -> Result<Option<IndirectValue>>,
+    ) -> Result<Object> {
         let mut current = object.clone();
         for _ in 0..MAX_REFERENCE_CHAIN {
             let Object::Reference(id) = current else {
                 return Ok(current);
             };
-            current = match self.get(id)? {
+            current = match get(id)? {
                 None => Object::Null,
                 Some(IndirectValue::Object(next)) => next,
                 Some(IndirectValue::Stream(_)) => {
@@ -143,7 +170,7 @@ impl Document {
     /// Whether the file is encrypted (`/Encrypt`). ReadIT cannot decrypt
     /// yet, so its strings and streams are unreadable.
     pub fn is_encrypted(&self) -> bool {
-        self.trailer().get("Encrypt").is_some()
+        !matches!(self.trailer().get("Encrypt"), None | Some(Object::Null))
     }
 
     /// Every page, in order, with inherited attributes applied.
@@ -190,7 +217,7 @@ fn read_header(bytes: &[u8]) -> Result<Version> {
 mod tests {
     use super::*;
     use crate::object::PdfString;
-    use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, raw_xref_stream};
+    use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, raw_xref_stream, update};
 
     fn two_objects() -> Vec<u8> {
         pdf(&["<< /Type /Catalog >>", "(two)"])
@@ -483,6 +510,16 @@ mod tests {
     }
 
     #[test]
+    fn an_update_that_omits_trailer_entries_keeps_the_older_ones() {
+        let base = |extra| pdf_with_trailer(&["<< /Type /Catalog >>", "<< /Title (Old) >>"], extra);
+        let doc = open(update(base("/Info 2 0 R /Encrypt 2 0 R"), &[(3, "null")]));
+        let info = doc.info().expect("valid info");
+        assert_eq!(info.get("Title"), Some(&string("Old")));
+        assert!(doc.is_encrypted());
+        assert_eq!(doc.trailer().get("Size"), Some(&Object::Integer(100)));
+    }
+
+    #[test]
     fn info_that_is_not_a_dictionary_is_rejected() {
         let error = with_trailer("/Info 5")
             .info()
@@ -491,7 +528,29 @@ mod tests {
     }
 
     #[test]
+    fn an_object_stream_that_needs_itself_is_rejected() {
+        // Object 2, the filter of object stream 1, is packed in stream 1.
+        let mut bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter 2 0 R \
+            /Length 8 >>\nstream\n2 0 null\nendstream\nendobj\n"
+            .to_vec();
+        let xref = bytes.len();
+        let at = u8::try_from(xref).expect("small file");
+        bytes.extend_from_slice(
+            b"3 0 obj\n<< /Type /XRef /Size 4 /W [1 1 1] /Length 12 >>\nstream\n",
+        );
+        bytes.extend_from_slice(&[0, 0, 0, 1, 9, 0, 2, 1, 0, 1, at, 0]);
+        bytes.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let error = open(bytes)
+            .get(ObjectId::new(2, 0))
+            .expect_err("reading object 2 needs object 2");
+        assert_eq!(error.kind, ErrorKind::InvalidObjectStream);
+    }
+
+    #[test]
     fn encryption_is_reported_from_the_trailer() {
+        assert!(!with_trailer("/Encrypt null").is_encrypted());
         assert!(with_trailer("/Encrypt 2 0 R").is_encrypted());
         assert!(!with_trailer("").is_encrypted());
     }
