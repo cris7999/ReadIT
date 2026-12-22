@@ -640,7 +640,14 @@ mod tests {
         };
         let needle = Shape {
             transform: Matrix([1e30, 0.0, 0.0, 1e-20, 0.0, 0.0]),
-            ..line((0.0, 0.0), (1.0, 1.0))
+            ..shape(|path| {
+                path.move_to(Point::new(-1.0, 0.0));
+                path.curve_to(
+                    Point::new(1.0, 1e20),
+                    Point::new(-1.0, 2e20),
+                    Point::new(1.0, 3e20),
+                );
+            })
         };
         render(vec![stroke(needle, round)], 1.0);
         for size in [1e5, 1e9, 1e20, 1e38, 1e200, 1e308] {

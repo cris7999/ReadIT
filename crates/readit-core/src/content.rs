@@ -138,6 +138,7 @@ mod tests {
         let image = b"q BI /W 2 /H 2 /BPC 8 ID \x01EI(\x02 EIx \xFF\nEI Q";
         assert_eq!(names(image), ["q", "BI", "Q"]);
         assert_eq!(read(image)[1].1, []);
+        assert_eq!(names(b"BI ID EI Q"), ["BI", "Q"]);
         assert_eq!(names(b"BI /W 1 ID abc EI"), ["BI"]);
         assert_eq!(names(b"BI /W 1 ID abc Q"), ["BI"]);
         assert_eq!(names(b"BI /W 1"), ["BI"]);

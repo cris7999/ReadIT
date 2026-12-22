@@ -59,6 +59,12 @@ peor, 9), dryer no encuentra duplicados de 0,8 o más y cargo-mutants no deja
 supervivientes en readit-core ni en readit-cli. El único es el `main` provisional
 de readit-app, que se sustituye en M3.
 
+**Estado al cerrar M2 (2026-12-22):** la peor función tiene CRAP 9 y dryer no
+encuentra duplicados. cargo-mutants se paró a mitad del código nuevo (237
+mutantes cazados; de los supervivientes vistos solo queda el límite
+`MAX_STRETCH` de `vello.rs`, sin un test que lo necesite). Desde ahora se usa solo
+sobre las funciones de más riesgo (`-F`), para no frenar el trabajo.
+
 ## Corpus de PDF reales
 
 Los tests usan sobre todo PDF generados por nosotros, así que no detectan lo que
