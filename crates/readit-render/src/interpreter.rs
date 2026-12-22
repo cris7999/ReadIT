@@ -965,7 +965,7 @@ mod tests {
 
     #[test]
     fn what_cannot_be_drawn_yet_is_reported() {
-        let resources = "/ExtGState << /B << /BM /Multiply >> /M << /SMask << >> >> >> \
+        let resources = "/ExtGState << /B << /BM /Multiply >> /A << /BM [/Screen /Normal] >> /M << /SMask << >> >> >> \
                      /XObject << /I 5 0 R >>";
         let image = stream("/Subtype /Image", "");
         let page = format!("/Resources << {resources} >>");
@@ -978,6 +978,7 @@ mod tests {
             ("BI /W 1 ID a EI", Skipped::Images),
             ("/Sh sh", Skipped::Shadings),
             ("/B gs", Skipped::BlendModes),
+            ("/A gs", Skipped::BlendModes),
             ("/M gs", Skipped::SoftMasks),
         ];
         for (content, expected) in cases {
@@ -1007,6 +1008,23 @@ mod tests {
                 format!("stroke {BLACK} M10,200 L11,199"),
             ]
         );
+    }
+
+    #[test]
+    fn a_form_that_leaves_states_open_does_not_change_the_page() {
+        let form = stream("/Subtype /Form", "2 0 0 2 0 0 cm q 3 0 0 3 0 0 cm q");
+        let page = "/Resources << /XObject << /F 5 0 R >> >>";
+        let list = draw_page(page, "/F Do 1 1 m f Q Q 1 1 m f", &[&form]);
+        let point = format!("fill {BLACK} M1,199");
+        assert_eq!(sketch(&list), [point.clone(), point]);
+    }
+
+    #[test]
+    fn objects_of_other_kinds_draw_nothing() {
+        let page = "/Resources << /XObject << /P 5 0 R /N 6 0 R >> >>";
+        let others = [stream("/Subtype /PS", "1 1 m f"), stream("", "1 1 m f")];
+        let list = draw_page(page, "/P Do /N Do", &[&others[0], &others[1]]);
+        assert!(list.items.is_empty());
     }
 
     #[test]

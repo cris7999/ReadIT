@@ -46,6 +46,7 @@ fn wrong_arguments_print_the_usage_and_exit_2() {
         &["info"],
         &["info", "a", "b"],
         &["frobnicate", "a.pdf"],
+        &["frobnicate", "a.pdf", "1", "a.png"],
         &["render", "a.pdf", "1"],
         &["render", "a.pdf", "0", "a.png"],
         &["render", "a.pdf", "one", "a.png"],

@@ -123,3 +123,26 @@ impl Form {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use readit_core::parser::parse_object;
+    use readit_core::test_pdf::pdf;
+
+    #[test]
+    fn the_length_counts_every_resource() {
+        let config = "<< /BaseState /OFF >>";
+        let catalog = format!("<< /Type /Catalog /OCProperties << /D {config} >> >>");
+        let doc = Document::from_bytes(pdf(&[&catalog])).expect("should open");
+        let resources = b"<< /ColorSpace << /A /DeviceRGB /B /DeviceRGB >> \
+            /ExtGState << /A << >> /B << >> /C << >> >> \
+            /XObject << /A 7 0 R /B 7 0 R /C 7 0 R /D 7 0 R >> \
+            /Properties << /A 7 0 R /B 7 0 R /C 7 0 R /D 7 0 R /E 7 0 R >> >>";
+        let Ok(Object::Dictionary(resources)) = parse_object(resources) else {
+            panic!("valid dictionary");
+        };
+        let resources = Resources::read(&doc, &Layers::read(&doc), &resources);
+        assert_eq!(resources.len(), 2 + 3 + 4 + 5);
+    }
+}

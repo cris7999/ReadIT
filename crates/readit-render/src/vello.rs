@@ -3,7 +3,7 @@
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect, Shape as _, Stroke};
 use vello_cpu::peniko::{Fill, ImageAlphaType};
-use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, ResetOptions, Resources, TargetInit};
 
 use crate::display_list::{
     Color, DisplayList, FillRule, Item, LineCap, LineJoin, Shape, StrokeStyle,
@@ -18,11 +18,9 @@ const MIN_THICKNESS: f64 = 1.0;
 const MIN_DASH_PERIOD: f64 = 0.25;
 /// Most dashes drawn one by one in a page.
 const MAX_DASHES: f64 = 1e6;
-/// A curve that goes farther than this, in pixels, is drawn as a line:
-/// vello_cpu runs out of memory splitting it, and its numbers, of 32 bits,
-/// have lost the shape of the curve anyway.
-const MAX_CURVE: f64 = 1e7;
-/// Points stay within this distance, in pixels.
+/// Points stay within this distance, in pixels: vello_cpu runs out of
+/// memory splitting longer curves, and its numbers, of 32 bits, have lost
+/// their shape anyway.
 const MAX_COORDINATE: f64 = 1e9;
 /// Strokes stretched more than this times are flat, and not drawn.
 const MAX_STRETCH: f64 = 1e4;
@@ -37,14 +35,13 @@ pub struct VelloCpu {
 impl Rasterizer for VelloCpu {
     fn render(&mut self, list: &DisplayList, scale: f64) -> Result<Image, ImageTooLarge> {
         let (width, height) = image_size(list.width, list.height, scale)?;
-        let context = match &mut self.context {
-            Some(context) if (context.width(), context.height()) == (width, height) => {
-                context.reset();
-                context
-            }
-            // Other sizes start again.
-            context => context.insert(RenderContext::new(width, height)),
-        };
+        let context = self
+            .context
+            .get_or_insert_with(|| RenderContext::new(width, height));
+        context.reset_with(ResetOptions {
+            size: Some((width, height)),
+            ..ResetOptions::default()
+        });
         let mut painter = Painter {
             context,
             page: Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]),
@@ -122,7 +119,7 @@ impl Painter<'_> {
         if turn.0[..4].iter().any(|number| number.abs() > MAX_STRETCH) {
             return;
         }
-        let width = width.clamp(MIN_THICKNESS, MAX_CURVE);
+        let width = width.clamp(MIN_THICKNESS, MAX_COORDINATE);
         let mut stroke = pen(style, width);
         let mut color = color;
         if let Some(dashes) = Dashes::new(style, scale) {
@@ -213,20 +210,12 @@ fn outline(path: &Path, matrix: &Matrix) -> BezPath {
         let limit = |value: f64| value.clamp(-MAX_COORDINATE, MAX_COORDINATE);
         (limit(x), limit(y))
     };
-    let is_far = |(x, y): (f64, f64)| x.abs().max(y.abs()) > MAX_CURVE;
     let mut outline = BezPath::with_capacity(path.segments().len());
     for segment in path.segments() {
         match *segment {
             Segment::Move(point) => outline.move_to(at(point)),
             Segment::Line(point) => outline.line_to(at(point)),
-            Segment::Curve(a, b, point) => {
-                let (a, b, point) = (at(a), at(b), at(point));
-                if is_far(a) || is_far(b) || is_far(point) {
-                    outline.line_to(point);
-                } else {
-                    outline.curve_to(a, b, point);
-                }
-            }
+            Segment::Curve(a, b, point) => outline.curve_to(at(a), at(b), at(point)),
             Segment::Close => outline.close_path(),
         }
     }
@@ -418,13 +407,19 @@ mod tests {
 
     #[test]
     fn one_rasterizer_draws_pages_of_different_sizes() {
-        let list = page(vec![fill(rect(0.0, 0.0, 1.0, 1.0), BLACK)]);
+        let list = page(vec![
+            fill(rect(0.0, 0.0, 1.0, 1.0), BLACK),
+            fill(rect(19.0, 9.0, 1.0, 1.0), BLACK),
+        ]);
         let mut rasterizer = VelloCpu::default();
         for scale in [3.0, 1.0, 5.0, 5.0] {
             let image = rasterizer.render(&list, scale).expect("small image");
             assert_eq!(f64::from(image.width), 20.0 * scale);
             assert_eq!(pixel(&image, 0, 0), BLACK_PIXEL);
             assert_eq!(pixel(&image, 6, 0), WHITE_PIXEL);
+            let (right, bottom) = (image.width - 1, image.height - 1);
+            let corner = pixel(&image, right.into(), bottom.into());
+            assert_eq!(corner, BLACK_PIXEL);
         }
         let too_large = rasterizer.render(&list, 1e9);
         assert_eq!(too_large, Err(ImageTooLarge));
@@ -639,6 +634,15 @@ mod tests {
     #[test]
     fn extreme_coordinates_neither_hang_nor_crash() {
         let start = Instant::now();
+        let round = StrokeStyle {
+            cap: LineCap::Round,
+            ..wide(10.0)
+        };
+        let needle = Shape {
+            transform: Matrix([1e30, 0.0, 0.0, 1e-20, 0.0, 0.0]),
+            ..line((0.0, 0.0), (1.0, 1.0))
+        };
+        render(vec![stroke(needle, round)], 1.0);
         for size in [1e5, 1e9, 1e20, 1e38, 1e200, 1e308] {
             let curve = || {
                 shape(|path| {
@@ -692,6 +696,36 @@ mod tests {
         let down = ink(&mut (0..10).map(|y| (12, y)));
         assert!((250..=260).contains(&across), "{across}");
         assert!((250..=260).contains(&down), "{down}");
+    }
+
+    #[test]
+    fn a_line_of_one_pixel_is_not_deformed() {
+        let stretched = Shape {
+            transform: Matrix([4.0, 0.0, 0.0, 0.25, 0.0, 0.0]),
+            ..line((2.625, 0.0), (2.625, 40.0))
+        };
+        let image = render(vec![stroke(stretched, wide(1.0))], 1.0);
+        assert_eq!(pixel(&image, 10, 5), BLACK_PIXEL);
+        assert_eq!(pixel(&image, 9, 5), WHITE_PIXEL);
+        assert_eq!(pixel(&image, 11, 5), WHITE_PIXEL);
+    }
+
+    #[test]
+    fn dashes_are_counted_in_pixels() {
+        let shade = |dash: f64, length: f64| {
+            let scale = 1e4;
+            let line = Shape {
+                transform: Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]),
+                ..line((0.0, 5.0 / scale), (length / scale, 5.0 / scale))
+            };
+            let style = StrokeStyle {
+                width: 10.0 / scale,
+                ..dashed(&[dash / scale], 0.0)
+            };
+            pixel(&render(vec![stroke(line, style)], 1.0), 5, 5)
+        };
+        assert_near(shade(1.0, 1e8), [128; 3]);
+        assert_eq!(shade(5e3, 1e7), BLACK_PIXEL);
     }
 
     #[test]
