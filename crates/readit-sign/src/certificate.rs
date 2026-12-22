@@ -28,7 +28,7 @@ impl Certificate {
         let parsed = x509_cert::Certificate::from_der(&own).map_err(|_| Problem::Broken)?;
         let tbs = parsed.tbs_certificate();
         Ok(Self {
-            name: common_name(tbs.subject()),
+            name: person(&common_name(tbs.subject())).to_string(),
             issuer: common_name(tbs.issuer()),
             parsed,
             chain: [vec![own], authorities].concat(),
@@ -67,6 +67,12 @@ impl Certificate {
     }
 }
 
+/// The name without what the Spanish identity card adds to tell its
+/// certificates apart.
+fn person(name: &str) -> &str {
+    name.trim_end_matches(" (FIRMA)")
+}
+
 /// The name of a person or of an authority, or all that is said of them if
 /// they have none.
 fn common_name(name: &Name) -> String {
@@ -82,4 +88,16 @@ fn common_name(name: &Name) -> String {
         })
     });
     text.unwrap_or_else(|| name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_name_of_a_card_is_only_that_of_the_person() {
+        let name = "PEÑA PÉREZ, ANA";
+        assert_eq!(person(&format!("{name} (FIRMA)")), name);
+        assert_eq!(person(name), name);
+    }
 }
