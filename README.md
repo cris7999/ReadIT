@@ -5,7 +5,7 @@ en Windows y Linux.
 
 > Estado: **M5 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
 > y se maneja con el teclado o con el ratón, con miniaturas, índice, enlaces,
-> búsqueda y pantalla completa.
+> búsqueda, copia de texto y pantalla completa.
 > En marcha: M6, el rendimiento.
 
 ## Arquitectura
@@ -53,8 +53,8 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
   que habría que usar las fuentes del sistema.
 - **Fuentes dañadas:** un índice de letras desordenado o con cabecera errónea deja
   letras sin dibujar (al menos 3 archivos de los 1131 de prueba).
-- **Texto:** seleccionar y copiar. La búsqueda encuentra el 94 % de las palabras que
-  encuentra PDFium en los archivos de prueba; fallan sobre todo los que no dicen
+- **Texto:** al copiar, los idiomas que se escriben de derecha a izquierda pueden
+  salir al revés. La búsqueda encuentra el 94 % de las palabras que encuentra PDFium en los archivos de prueba; fallan sobre todo los que no dicen
   qué letra es cada dibujo.
 
 ## Compilar
@@ -86,7 +86,9 @@ cargo run --release -p readit-app -- documento.pdf
 | Buscar | Ctrl+F o la lupa; Intro o F3 para el siguiente, con Mayús para el anterior |
 | Ver el índice | F5; las flechas abren y cierran cada parte |
 | Seguir un enlace | Hacer clic en él; Alt+Izquierda para volver a donde estabas |
-| Moverse | Rueda, arrastrar, flechas arriba y abajo, Espacio, Av Pág / Re Pág, Inicio / Fin |
+| Moverse | Rueda, arrastrar desde un sitio sin texto, flechas arriba y abajo, Espacio, Av Pág / Re Pág, Inicio / Fin |
+| Seleccionar texto | Arrastrar sobre él; dos clics para una palabra, tres para una línea, Ctrl+A para todo |
+| Copiar | Ctrl+C o el botón derecho |
 | Zoom | Ctrl + rueda, Ctrl + `+` / `-` |
 | Página entera, tamaño real, ajustar al ancho | Ctrl+0, Ctrl+1, Ctrl+2 |
 | Pantalla completa | F11 o F; Esc para salir |

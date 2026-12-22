@@ -10,6 +10,7 @@ mod icon;
 mod layout;
 mod open_file;
 mod search;
+mod selection;
 #[cfg(test)]
 mod test_file;
 mod theme;

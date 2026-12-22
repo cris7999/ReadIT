@@ -1,8 +1,9 @@
 //! The thread that opens a file and draws its pages, so that the window
 //! never waits. Both sides only exchange messages.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::ColorImage;
@@ -17,9 +18,10 @@ use readit_render::{display_list, page_size, page_text};
 
 use crate::guide::{self, Heading, Link};
 use crate::search::Match;
+use crate::selection::Selection;
 use crate::view::{Part, Wish};
 
-/// Most letters of the pages kept to search in them again: 100 MB.
+/// Most letters of the pages kept to use them again: 130 MB.
 const MAX_KEPT_LETTERS: usize = 4 << 20;
 
 /// What the window asks for. Each kind replaces the one before.
@@ -28,6 +30,7 @@ enum Order {
     Draw(Request),
     /// `None` to stop.
     Search(Option<SearchOrder>),
+    Copy(Selection),
 }
 
 #[derive(Debug)]
@@ -46,6 +49,20 @@ pub struct Request {
     pub shown: Vec<Wish>,
 }
 
+impl Request {
+    /// The pages that are in the window, or almost, and not only as
+    /// thumbnails.
+    fn open_pages(&self) -> impl Iterator<Item = usize> {
+        let wishes = self.wishes.iter();
+        let open = wishes.filter(|wish| wish.part != Part::Thumbnail);
+        open.map(|wish| wish.page)
+    }
+
+    pub fn has_open(&self, page: usize) -> bool {
+        self.open_pages().any(|open| open == page)
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     /// The file is open; the width and height of each page, in points.
@@ -54,6 +71,10 @@ pub enum Event {
     Outline(Vec<Heading>),
     /// What the search with this number found in a page.
     Searched(u64, usize, Vec<Match>),
+    /// The text of an open page, once for each time it is opened.
+    Read(usize, Arc<PageText>),
+    /// The text that was asked for, to copy it.
+    Copied(String),
     /// The file cannot be read; nothing else will come.
     Failed(String),
     Drawn(Wish, Result<Drawing, String>),
@@ -106,6 +127,18 @@ impl Worker {
     pub fn search(&self, search: Option<SearchOrder>) {
         let _ = self.orders.send(Order::Search(search));
     }
+
+    /// Asks for the text chosen.
+    pub fn copy(&self, selection: Selection) {
+        let _ = self.orders.send(Order::Copy(selection));
+    }
+}
+
+/// The text chosen, while it is gathered page by page.
+struct Copying {
+    selection: Selection,
+    next_page: usize,
+    text: String,
 }
 
 /// What the thread keeps.
@@ -122,7 +155,12 @@ struct Artist {
     pending: VecDeque<Wish>,
     /// What to search for and how many pages are done.
     search: Option<(SearchOrder, usize)>,
-    texts: HashMap<usize, PageText>,
+    /// The open pages whose text the window does not have, and those that it
+    /// has.
+    unread: VecDeque<usize>,
+    read: HashSet<usize>,
+    copying: Option<Copying>,
+    texts: HashMap<usize, Arc<PageText>>,
     /// How many more letters may be kept.
     letters_left: usize,
 }
@@ -144,6 +182,9 @@ impl Artist {
             drawn: Vec::new(),
             pending: VecDeque::new(),
             search: None,
+            unread: VecDeque::new(),
+            read: HashSet::new(),
+            copying: None,
             texts: HashMap::new(),
             letters_left: MAX_KEPT_LETTERS,
         })
@@ -157,7 +198,7 @@ impl Artist {
             listens = listens && tell(Event::Outline(outline));
         }
         while listens {
-            if self.pending.is_empty() && self.search.is_none() {
+            if self.is_idle() {
                 let Ok(order) = orders.recv() else {
                     return;
                 };
@@ -168,16 +209,77 @@ impl Artist {
             if let Some(wish) = self.pending.pop_front() {
                 self.drawn.push(wish);
                 listens = tell(Event::Drawn(wish, self.draw(wish)));
-            } else if let Some(event) = self.search_page() {
+            } else if let Some(event) = self.use_text() {
                 listens = tell(event);
             }
         }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.pending.is_empty()
+            && self.unread.is_empty()
+            && self.copying.is_none()
+            && self.search.is_none()
+    }
+
+    /// Does a piece of what needs the text of the pages, which waits for the
+    /// drawings.
+    fn use_text(&mut self) -> Option<Event> {
+        if let Some(page) = self.unread.pop_front() {
+            return self
+                .read
+                .insert(page)
+                .then(|| Event::Read(page, self.text(page)));
+        }
+        if let Some(copying) = self.copying.take() {
+            return self.copy_page(copying);
+        }
+        self.search_page()
+    }
+
+    /// Adds a page to the text, which is told when it is whole.
+    fn copy_page(&mut self, mut copying: Copying) -> Option<Event> {
+        let page = copying.next_page;
+        if page >= self.pages.len() || page > copying.selection.last_page() {
+            return (!copying.text.is_empty()).then_some(Event::Copied(copying.text));
+        }
+        let text = self.text(page);
+        let chosen = text.written(copying.selection.in_page(page));
+        if !chosen.is_empty() && !copying.text.is_empty() {
+            copying.text.push('\n');
+        }
+        copying.text.push_str(chosen);
+        copying.next_page += 1;
+        self.copying = Some(copying);
+        None
+    }
+
+    /// The text of a page, kept if there is space.
+    fn text(&mut self, page: usize) -> Arc<PageText> {
+        if let Some(text) = self.texts.get(&page) {
+            return Arc::clone(text);
+        }
+        let text = self.pages.get(page).map(|page| page_text(&self.doc, page));
+        // What cannot be read has no text.
+        let text = Arc::new(text.and_then(Result::ok).unwrap_or_default());
+        if self.letters_left > 0 {
+            self.letters_left = self.letters_left.saturating_sub(text.len());
+            self.texts.insert(page, Arc::clone(&text));
+        }
+        text
     }
 
     fn obey(&mut self, order: Order) {
         match order {
             Order::Draw(request) => self.plan(request),
             Order::Search(search) => self.search = search.map(|search| (search, 0)),
+            Order::Copy(selection) => {
+                self.copying = Some(Copying {
+                    selection,
+                    next_page: selection.first_page(),
+                    text: String::new(),
+                });
+            }
         }
     }
 
@@ -190,26 +292,18 @@ impl Artist {
             return None;
         }
         let page = (search.start + done) % count;
-        let text = self.texts.remove(&page).unwrap_or_else(|| {
-            // What cannot be read has nothing to find.
-            let text = page_text(&self.doc, &self.pages[page]).unwrap_or_default();
-            self.letters_left = self.letters_left.saturating_sub(text.len());
-            text
-        });
+        let text = self.text(page);
         let event = Event::Searched(search.id, page, text.find(&search.query));
-        if self.letters_left > 0 {
-            self.texts.insert(page, text);
-        }
         self.search = Some((search, done + 1));
         Some(event)
     }
 
-    fn plan(&mut self, Request { wishes, shown }: Request) {
-        let is_open = |page: &usize| {
-            let mut wishes = wishes.iter().filter(|wish| wish.part != Part::Thumbnail);
-            wishes.any(|wish| wish.page == *page)
-        };
-        self.lists.retain(|page, _| is_open(page));
+    fn plan(&mut self, request: Request) {
+        self.lists.retain(|page, _| request.has_open(*page));
+        self.read.retain(|page| request.has_open(*page));
+        self.unread = request.open_pages().collect();
+        self.unread.retain(|page| !self.read.contains(page));
+        let Request { wishes, shown } = request;
         self.drawn.retain(|wish| wishes.contains(wish));
         self.pending = wishes.into();
         self.pending
@@ -250,12 +344,19 @@ impl Artist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selection::Place;
     use crate::test_file::TestFile;
     use std::time::Duration;
 
+    /// The next event, but for the texts of the pages.
     fn next(worker: &Worker) -> Event {
-        let event = worker.events.recv_timeout(Duration::from_secs(20));
-        event.expect("an event in time")
+        loop {
+            let event = worker.events.recv_timeout(Duration::from_secs(20));
+            match event.expect("an event in time") {
+                Event::Read(..) => {}
+                event => return event,
+            }
+        }
     }
 
     /// The page and size of the next drawing, and what it misses.
@@ -379,6 +480,58 @@ mod tests {
         // It still draws.
         ask(&worker, vec![wish(0, 1.0)]);
         assert_eq!(next_drawing(&worker).0, 0);
+    }
+
+    #[test]
+    fn the_text_of_open_pages_comes_after_their_drawings() {
+        let file = TestFile::with_guide();
+        let worker = Worker::open(file.path(), || {});
+        assert!(matches!(next(&worker), Event::Opened(_)));
+        assert!(matches!(next(&worker), Event::Outline(_)));
+        let thumbnail = Wish {
+            part: Part::Thumbnail,
+            ..wish(4, 0.5)
+        };
+        let events = |wishes: Vec<Wish>, count: usize| -> Vec<String> {
+            ask(&worker, wishes);
+            let events = (0..count).map(|_| {
+                let event = worker.events.recv_timeout(Duration::from_secs(20));
+                match event.expect("an event in time") {
+                    Event::Drawn(wish, _) => format!("drawn {}", wish.page),
+                    Event::Read(page, text) => format!("{page} {}", text.written(0..99)),
+                    other => panic!("not expected: {other:?}"),
+                }
+            });
+            events.collect()
+        };
+        let first = events(vec![wish(1, 1.0), wish(2, 1.0), thumbnail], 5);
+        let expected = ["drawn 1", "drawn 2", "drawn 4", "1 dos", "2 tres Canción"];
+        assert_eq!(first, expected);
+        // Only again if the page was closed.
+        assert_eq!(events(vec![wish(1, 2.0)], 1), ["drawn 1"]);
+        let again = events(vec![wish(1, 2.0), wish(2, 1.0)], 2);
+        assert_eq!(again, ["drawn 2", "2 tres Canción"]);
+    }
+
+    #[test]
+    fn the_text_chosen_is_copied_from_every_page() {
+        let file = TestFile::with_guide();
+        let worker = Worker::open(file.path(), || {});
+        assert!(matches!(next(&worker), Event::Opened(_)));
+        assert!(matches!(next(&worker), Event::Outline(_)));
+        let place = |page, letter| Place { page, letter };
+        for (start, end, expected) in [
+            (place(1, 1), place(2, 4), "os\ntres"),
+            (place(5, 2), place(9, 1), "is"),
+        ] {
+            // Nothing chosen says nothing.
+            worker.copy(Selection::new(start, start));
+            worker.copy(Selection::new(start, end));
+            let Event::Copied(text) = next(&worker) else {
+                panic!("should copy");
+            };
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]

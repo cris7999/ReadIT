@@ -149,7 +149,10 @@ impl Viewer {
     fn receive_keys(&mut self, ui: &mut Ui) {
         let has_keyboard = !ui.ctx().egui_wants_keyboard_input();
         let pressed = |modifiers, key| ui.input_mut(|input| input.consume_key(modifiers, key));
-        if let Some(command) = command(has_keyboard, pressed) {
+        let command = command(has_keyboard, pressed);
+        let copies = ui.input(|input| input.events.contains(&egui::Event::Copy));
+        let copy = (has_keyboard && copies).then_some(Command::Copy);
+        if let Some(command) = command.or(copy) {
             self.run(command, ui.ctx());
         }
     }
@@ -168,7 +171,7 @@ impl Viewer {
             Command::FullScreen => self.set_full_screen(!self.is_full_screen, ctx),
             Command::Leave if self.shows_help => self.shows_help = false,
             Command::Leave => {
-                if !self.close_search() {
+                if !self.close_search() && !self.clear_selection() {
                     self.set_full_screen(false, ctx);
                 }
             }
@@ -197,6 +200,14 @@ impl Viewer {
     fn close_search(&mut self) -> bool {
         match &mut self.state {
             State::Open(file) => file.close_search(),
+            _ => false,
+        }
+    }
+
+    /// Whether there was something chosen.
+    fn clear_selection(&mut self) -> bool {
+        match &mut self.state {
+            State::Open(file) => file.clear_selection(),
             _ => false,
         }
     }
@@ -627,6 +638,8 @@ mod tests {
         viewer: Viewer,
         ctx: Context,
         shapes: Vec<ClippedShape>,
+        /// The last text that was copied.
+        copied: Option<String>,
     }
 
     impl Window {
@@ -635,6 +648,7 @@ mod tests {
                 viewer: Viewer::default(),
                 ctx: Context::default(),
                 shapes: Vec::new(),
+                copied: None,
             };
             window.viewer.open(file.path(), &window.ctx);
             window
@@ -655,6 +669,11 @@ mod tests {
             };
             let mut output = self.ctx.run_ui(input, |ui| self.viewer.show(ui));
             output.textures_delta.clear();
+            for command in output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    self.copied = Some(text);
+                }
+            }
             self.shapes = output.shapes;
         }
 
@@ -683,16 +702,48 @@ mod tests {
         }
 
         fn click(&mut self, place: Pos2) {
-            self.frame(vec![egui::Event::PointerMoved(place)]);
-            for pressed in [true, false] {
-                self.frame(vec![egui::Event::PointerButton {
-                    pos: place,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
+            self.drag(place, place);
             self.wait(Self::is_drawn);
+        }
+
+        /// Moves the pointer pressed from one place to another.
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            // It may be over something else until the next frame.
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            for part in [0.5, 1.0] {
+                self.frame(vec![egui::Event::PointerMoved(from.lerp(to, part))]);
+            }
+            self.frame(vec![button(to, false)]);
+        }
+
+        /// A place of a page in the window, by its points.
+        fn place(&self, page: usize, x: f64, y: f64) -> Pos2 {
+            let file = self.file();
+            let corner = file.view.page_corner(&file.layout, page);
+            let place = |corner: f64, offset: f64, distance: f64| {
+                (corner - offset + distance * file.view.zoom) as f32
+            };
+            let offset = file.view.offset;
+            let (x, y) = (place(corner.x, offset.x, x), place(corner.y, offset.y, y));
+            Pos2::new(x, BAR + y)
+        }
+
+        /// What `Ctrl+C` copies.
+        fn copy(&mut self) -> Option<String> {
+            self.copied = None;
+            self.frame(vec![egui::Event::Copy]);
+            for _ in 0..20 {
+                self.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.copied.take()
         }
 
         /// Every way to fit the pages, without waiting for drawings.
@@ -1002,6 +1053,103 @@ mod tests {
         assert_eq!(window.top_page(), Some(0));
     }
 
+    /// The third page of the guide, which says `tres Canción` at its bottom.
+    fn at_the_third_page() -> Window {
+        let mut window = Window::drawn(&TestFile::with_guide());
+        window.press(CTRL, Key::Num0);
+        for _ in 0..2 {
+            window.press(NONE, Key::ArrowRight);
+        }
+        window.wait(|window| window.file().has_text(2));
+        window
+    }
+
+    #[test]
+    fn dragging_over_text_chooses_it() {
+        let mut window = at_the_third_page();
+        let offset = window.file().view.offset.y;
+        let (start, end) = (window.place(2, 5.5, 192.0), window.place(2, 90.0, 192.0));
+        window.drag(start, end);
+        assert_eq!(window.copy().as_deref(), Some("tres Canción"));
+        // Backwards too, and the document did not move.
+        window.drag(end - Vec2::new(end.x - start.x, 0.0) * 0.3, start);
+        assert!(window.file().selection.is_some());
+        assert_eq!(window.file().view.offset.y, offset);
+        window.press(NONE, Key::Escape);
+        assert_eq!(window.copy(), None);
+        // From a blank place, it moves.
+        window.drag(window.place(2, 50.0, 100.0), window.place(2, 50.0, 60.0));
+        assert!(window.file().selection.is_none());
+        assert!(window.file().view.offset.y > offset + 10.0);
+    }
+
+    #[test]
+    fn clicks_choose_words_and_lines() {
+        let mut window = at_the_third_page();
+        let place = window.place(2, 30.0, 192.0);
+        for expected in [None, Some("Canción"), Some("tres Canción")] {
+            window.drag(place, place);
+            // Only a copy at the end, since the clicks must be quick.
+            let chosen = window.file().chosen_text(2);
+            assert_eq!(chosen.as_deref(), expected);
+        }
+        assert_eq!(window.copy().as_deref(), Some("tres Canción"));
+        window.click(window.place(2, 50.0, 100.0));
+        assert_eq!(window.copy(), None);
+    }
+
+    #[test]
+    fn a_click_with_shift_reaches_farther() {
+        let mut window = at_the_third_page();
+        let (start, end) = (window.place(2, 5.5, 192.0), window.place(2, 13.0, 192.0));
+        window.drag(start, end);
+        let chosen = window.file().chosen_text(2).expect("something chosen");
+        assert!(
+            "tres".starts_with(&chosen) && !chosen.is_empty(),
+            "{chosen}"
+        );
+        window.frame(vec![egui::Event::ModifiersChanged(Modifiers::SHIFT)]);
+        window.click(window.place(2, 95.0, 192.0));
+        assert_eq!(window.copy().as_deref(), Some("tres Canción"));
+    }
+
+    #[test]
+    fn everything_can_be_copied() {
+        let mut window = at_the_third_page();
+        window.press(CTRL, Key::A);
+        let all = "uno\ndos\ntres Canción\ncuatro\ncinco\nseis";
+        assert_eq!(window.copy().as_deref(), Some(all));
+        // In the search these keys are for its field.
+        window.press(NONE, Key::Escape);
+        window.press(CTRL, Key::F);
+        window.press(CTRL, Key::A);
+        assert!(window.file().selection.is_none());
+        let file = TestFile::with_pages(0);
+        let mut empty = Window::open(&file);
+        empty.wait(|window| window.text().contains("/ 0"));
+        empty.press_zoom_modes();
+        empty.viewer.run(Command::SelectAll, &empty.ctx.clone());
+        assert_eq!(empty.copy(), None);
+    }
+
+    #[test]
+    fn choosing_past_the_edge_moves_the_document() {
+        let mut window = at_the_third_page();
+        let offset = window.file().view.offset.y;
+        let start = window.place(2, 5.5, 192.0);
+        window.frame(vec![egui::Event::PointerMoved(start)]);
+        window.frame(vec![egui::Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: NONE,
+        }]);
+        window.frame(vec![egui::Event::PointerMoved(Pos2::new(350.0, 540.0))]);
+        window.wait(|window| window.file().view.offset.y > offset + 300.0);
+        let selection = window.file().selection.expect("something chosen");
+        assert_eq!((selection.first_page(), selection.last_page()), (2, 3));
+    }
+
     #[test]
     fn full_screen_shows_only_the_document() {
         let mut window = Window::drawn(&TestFile::with_pages(5));
@@ -1048,6 +1196,7 @@ mod tests {
             viewer: Viewer::default(),
             ctx: Context::default(),
             shapes: Vec::new(),
+            copied: None,
         };
         empty.frame(Vec::new());
         empty.frame(Vec::new());

@@ -94,6 +94,12 @@ Por encima de CRAP 10 quedan, además de los `match` ya dichos, `Plan::step` (13
 `Navigator::place` (13,7), `into_colors` (11,0), `named_places` (10,4) y `left_top`
 (10,2). No se han pasado mutantes.
 
+**Estado al añadir seleccionar y copiar (2026-12-22):** por encima de CRAP 10 solo
+entra otro `match` con una línea por aviso, `OpenFile::receive_events` (10,2). dryer
+no encuentra duplicados. Se eligió texto por toda la página en 1190 páginas de
+prueba: ningún fallo, y 0,2 ms como mucho por cada movimiento del ratón. Lo copiado
+no se ha comparado con PDFium. No se han pasado mutantes.
+
 **Estado al añadir índice, enlaces y búsqueda (2026-12-22):** los dos `run`,
 `control` y `icon::draw` siguen por encima de CRAP 10 por lo mismo: un `match` con
 una línea por orden o icono. dryer no encuentra duplicados. La búsqueda se

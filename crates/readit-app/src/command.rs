@@ -13,6 +13,9 @@ pub enum Command {
     Search,
     NextMatch,
     PreviousMatch,
+    /// Copies the text chosen.
+    Copy,
+    SelectAll,
     /// To write the number of a page.
     ChoosePage,
     FirstPage,
@@ -29,14 +32,14 @@ pub enum Command {
     Thumbnails,
     Outline,
     FullScreen,
-    /// Leaves the search or the full screen.
+    /// Leaves the search, the text chosen or the full screen.
     Leave,
     Help,
 }
 
 /// Those with more modifiers go first: egui accepts a key with Shift as if
-/// it had none.
-const KEYS: [(Modifiers, Key, Command); 31] = [
+/// it had none. The keys to copy are not here: the system tells them apart.
+const KEYS: [(Modifiers, Key, Command); 32] = [
     (Modifiers::COMMAND, Key::O, Command::Open),
     (Modifiers::COMMAND, Key::G, Command::ChoosePage),
     (Modifiers::COMMAND, Key::Plus, Command::ZoomIn),
@@ -48,6 +51,7 @@ const KEYS: [(Modifiers, Key, Command); 31] = [
     (Modifiers::COMMAND, Key::Home, Command::FirstPage),
     (Modifiers::COMMAND, Key::End, Command::End),
     (Modifiers::COMMAND, Key::F, Command::Search),
+    (Modifiers::COMMAND, Key::A, Command::SelectAll),
     (Modifiers::ALT, Key::ArrowLeft, Command::Back),
     (Modifiers::ALT, Key::ArrowRight, Command::Forward),
     (Modifiers::SHIFT, Key::F3, Command::PreviousMatch),
@@ -71,7 +75,7 @@ const KEYS: [(Modifiers, Key, Command); 31] = [
 ];
 
 /// What the help says. The font of the window has no arrows.
-pub const HELP: [(&str, &str); 16] = [
+pub const HELP: [(&str, &str); 17] = [
     ("Derecha  Izquierda", "Página siguiente y anterior"),
     ("Abajo  Arriba", "Bajar y subir un poco"),
     ("Espacio  Mayús+Espacio", "Bajar y subir una pantalla"),
@@ -80,6 +84,7 @@ pub const HELP: [(&str, &str); 16] = [
     ("Alt+Izquierda", "Volver a donde estabas"),
     ("Ctrl+F", "Buscar"),
     ("F3  Mayús+F3", "Resultado siguiente y anterior"),
+    ("Ctrl+C  Ctrl+A", "Copiar y seleccionar todo"),
     ("Ctrl +  Ctrl −", "Acercar y alejar (o Ctrl y la rueda)"),
     ("Ctrl+0", "Página entera"),
     ("Ctrl+1", "Tamaño real"),
@@ -90,11 +95,12 @@ pub const HELP: [(&str, &str); 16] = [
     ("F1", "Esta ayuda"),
 ];
 
-/// Whether a field may use the key: to write or to move in the text.
+/// Whether a field may use the key: to write, or to move in the text or
+/// choose it.
 fn is_for_fields(modifiers: Modifiers, key: Key) -> bool {
     let is_function = matches!(key, Key::F1 | Key::F3 | Key::F4 | Key::F5 | Key::F11);
-    let moves = matches!(key, Key::Home | Key::End);
-    !is_function && (modifiers != Modifiers::COMMAND || moves)
+    let is_of_text = matches!(key, Key::Home | Key::End | Key::A);
+    !is_function && (modifiers != Modifiers::COMMAND || is_of_text)
 }
 
 /// The command whose keys were pressed. A field or a button that has the

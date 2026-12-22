@@ -1,8 +1,10 @@
-//! The text of a page and where it is, to search in it.
+//! The text of a page and where it is, to search in it and to copy it.
 //!
 //! A page only has letters in places: words and lines are guessed from the
-//! gaps. Text is kept folded, as it is compared: without case, accents nor
-//! ligatures, and with one space between words.
+//! gaps. Text is kept twice: as it is written, and folded, as it is compared:
+//! without case, accents nor ligatures, and with one space between words.
+
+use std::ops::Range;
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -21,6 +23,11 @@ const LINE_GAP: f64 = 0.6;
 /// How far letters reach below and above their line.
 const DESCENT: f64 = -0.22;
 const ASCENT: f64 = 0.85;
+/// Text is this near to a place that is over it, in parts of a letter.
+const NEAR: f32 = 0.3;
+/// How much farther something is across the lines than along them: what is
+/// beside the end of a line is in that line.
+const ACROSS: f32 = 16.0;
 
 /// A box on the page, in points from the left top corner of the page.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +45,11 @@ pub struct PageText {
     letters: Vec<u32>,
     /// Of each letter.
     areas: Vec<Area>,
+    /// The letters as they are, with a space or a new line in the gaps.
+    written: String,
+    /// Where each letter starts in `written`. What fills a gap goes with the
+    /// letter before.
+    starts: Vec<u32>,
 }
 
 /// What to search for: some text, folded.
@@ -95,6 +107,19 @@ fn is_right_to_left(character: char) -> bool {
     matches!(character, '\u{590}'..='\u{8FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
 }
 
+/// `character` as it is copied: a ligature such as `ﬁ` is several letters.
+fn plain(character: char) -> impl Iterator<Item = char> {
+    let is_ligature = matches!(character, '\u{FB00}'..='\u{FB06}');
+    let (ligature, other) = if is_ligature {
+        (Some(character), None)
+    } else if character.is_control() {
+        (None, Some(' '))
+    } else {
+        (None, Some(character))
+    };
+    ligature.into_iter().nfkc().chain(other)
+}
+
 /// `character` as it is compared.
 fn fold(character: char) -> impl Iterator<Item = char> {
     let simple = match character {
@@ -128,7 +153,8 @@ impl PageText {
         while start < self.characters.len() {
             match query.length_at(&self.characters[start..]) {
                 Some(length) => {
-                    found.push(self.boxes(start, start + length));
+                    let letters = &self.letters[start..start + length];
+                    found.push(self.boxes_of(letters.iter().map(|letter| *letter as usize)));
                     start += length;
                 }
                 None => start += 1,
@@ -137,14 +163,127 @@ impl PageText {
         found
     }
 
-    fn boxes(&self, start: usize, end: usize) -> Vec<Area> {
+    /// The text of these letters, as it is written. Here and below, letters
+    /// that do not exist are left out.
+    pub fn written(&self, letters: Range<usize>) -> &str {
+        let letters = self.existing(letters);
+        let start = self.start(letters.start);
+        self.written[start..self.start(letters.end)].trim_end()
+    }
+
+    /// A box in every line that these letters take. Those of lines that are
+    /// very near are cut, so that they do not overlap.
+    pub fn boxes(&self, letters: Range<usize>) -> Vec<Area> {
+        let mut boxes = self.boxes_of(self.existing(letters));
+        for next in 1..boxes.len() {
+            let Area {
+                left, top, right, ..
+            } = boxes[next];
+            let line = &mut boxes[next - 1];
+            if left < line.right && line.left < right && line.top < top {
+                line.bottom = line.bottom.min(top);
+            }
+        }
+        boxes
+    }
+
+    /// Whether there is text at a point, or almost.
+    pub fn is_over(&self, x: f32, y: f32) -> bool {
+        self.areas.iter().any(|area| {
+            let margin = (area.right - area.left).max(area.bottom - area.top) * NEAR;
+            let (dx, dy) = area.distance(x, y);
+            dx <= margin && dy <= margin
+        })
+    }
+
+    /// The place between two letters nearest to a point: how many go before.
+    pub fn place_at(&self, x: f32, y: f32) -> Option<usize> {
+        let letter = self.nearest(x, y)?;
+        let (center_x, center_y) = self.areas[letter].center();
+        let (forward_x, forward_y) = self.direction(letter);
+        let along = (x - center_x) * forward_x + (y - center_y) * forward_y;
+        Some(letter + usize::from(along > 0.0))
+    }
+
+    /// The letters of the word at a point, or the sign that is there.
+    pub fn word_at(&self, x: f32, y: f32) -> Range<usize> {
+        let is_word = |letter| {
+            let first = self.letter(letter).chars().next();
+            first.is_some_and(char::is_alphanumeric)
+        };
+        self.around(x, y, |letter| {
+            let is_last = self.letter(letter).ends_with(char::is_whitespace);
+            !is_last && is_word(letter) && is_word(letter + 1)
+        })
+    }
+
+    pub fn line_at(&self, x: f32, y: f32) -> Range<usize> {
+        self.around(x, y, |letter| !self.letter(letter).ends_with('\n'))
+    }
+
+    /// The letter nearest to a point and those that go with it. `is_joined`
+    /// tells whether a letter goes with the next one.
+    fn around(&self, x: f32, y: f32, is_joined: impl Fn(usize) -> bool) -> Range<usize> {
+        let Some(letter) = self.nearest(x, y) else {
+            return 0..0;
+        };
+        let before = (0..letter).rev().take_while(|before| is_joined(*before));
+        let after = (letter..self.len() - 1).take_while(|after| is_joined(*after));
+        letter - before.count()..letter + after.count() + 1
+    }
+
+    fn nearest(&self, x: f32, y: f32) -> Option<usize> {
+        let distance = |area: &Area| {
+            let (dx, dy) = area.distance(x, y);
+            dx + dy * ACROSS
+        };
+        let distances = self.areas.iter().map(distance).enumerate();
+        let nearest = distances.min_by(|(_, a), (_, b)| a.total_cmp(b));
+        nearest.map(|(letter, _)| letter)
+    }
+
+    /// Where the text goes after a letter, by the one beside it.
+    fn direction(&self, letter: usize) -> (f32, f32) {
+        let beside = |from: usize, to: usize| {
+            let (from, to) = (self.areas.get(from)?, self.areas.get(to)?);
+            let ((x0, y0), (x1, y1)) = (from.center(), to.center());
+            from.is_beside(to).then_some((x1 - x0, y1 - y0))
+        };
+        let before = || beside(letter.checked_sub(1)?, letter);
+        beside(letter, letter + 1)
+            .or_else(before)
+            .unwrap_or((1.0, 0.0))
+    }
+
+    /// A letter as it is written, and what fills the gap after it.
+    fn letter(&self, letter: usize) -> &str {
+        &self.written[self.start(letter)..self.start(letter + 1)]
+    }
+
+    fn start(&self, letter: usize) -> usize {
+        let start = self.starts.get(letter);
+        start.map_or(self.written.len(), |start| *start as usize)
+    }
+
+    fn existing(&self, letters: Range<usize>) -> Range<usize> {
+        let end = letters.end.min(self.len());
+        letters.start.min(end)..end
+    }
+
+    fn boxes_of(&self, letters: impl Iterator<Item = usize>) -> Vec<Area> {
         let mut boxes: Vec<Area> = Vec::new();
-        for letter in &self.letters[start..end] {
-            let area = self.areas[*letter as usize];
+        let mut before = None;
+        for letter in letters {
+            let area = self.areas[letter];
+            let is_beside = |before: usize| {
+                let written = &self.written[self.start(before)..self.start(letter)];
+                !written.contains('\n') && self.areas[before].is_beside(&area)
+            };
             match boxes.last_mut() {
-                Some(last) if last.is_beside(&area) => last.join(&area),
+                Some(line) if before.is_some_and(is_beside) => line.join(&area),
                 _ => boxes.push(area),
             }
+            before = Some(letter);
         }
         boxes
     }
@@ -163,7 +302,23 @@ impl Area {
         }
     }
 
-    /// Whether both are in the same line of text, horizontal or vertical.
+    fn center(&self) -> (f32, f32) {
+        (
+            f32::midpoint(self.left, self.right),
+            f32::midpoint(self.top, self.bottom),
+        )
+    }
+
+    /// How far a point is from the box, to a side and up or down.
+    fn distance(&self, x: f32, y: f32) -> (f32, f32) {
+        let outside = |value: f32, from: f32, to: f32| (from - value).max(value - to).max(0.0);
+        (
+            outside(x, self.left, self.right),
+            outside(y, self.top, self.bottom),
+        )
+    }
+
+    /// Whether both letters are in the same line, horizontal or vertical.
     fn is_beside(&self, other: &Area) -> bool {
         let size = (self.right - self.left).min(self.bottom - self.top);
         let shares = |from: f32, to: f32| to - from > size * 0.5;
@@ -233,10 +388,15 @@ impl TextReader {
         let up = at(0.0, 1.0);
         let gap = self.gap(start, forward, up);
         self.separate(gap, text);
-        let Ok(letter) = u32::try_from(self.text.areas.len()) else {
+        self.fill(gap, text);
+        let letter = u32::try_from(self.text.areas.len());
+        let written = u32::try_from(self.text.written.len());
+        let (Ok(letter), Ok(start)) = (letter, written) else {
             return;
         };
         self.text.areas.push(Area::new(corners));
+        self.text.starts.push(start);
+        self.text.written.extend(text.chars().flat_map(plain));
         for character in text.chars() {
             self.last = Some(character);
             fold(character).for_each(|folded| self.push(folded, letter));
@@ -280,6 +440,18 @@ impl TextReader {
             Gap::Word
         } else {
             Gap::None
+        }
+    }
+
+    /// Writes what is in `gap` before `next`, if the file does not.
+    fn fill(&mut self, gap: Gap, next: &str) {
+        let written = &mut self.text.written;
+        let has_space =
+            written.ends_with(char::is_whitespace) || next.starts_with(char::is_whitespace);
+        match gap {
+            Gap::Line => written.push('\n'),
+            Gap::Word if !has_space => written.push(' '),
+            Gap::Word | Gap::None => {}
         }
     }
 
@@ -461,6 +633,107 @@ mod tests {
             bottom: 30.0,
         };
         assert_eq!(boxes, [[expected]]);
+    }
+
+    #[test]
+    fn text_is_copied_as_it_is_written() {
+        let text = read(&[
+            (0.0, 10.0, "La Acción"),
+            (50.0, 10.0, "ﬁnal "),
+            (0.0, 22.0, "infor-"),
+            (0.0, 34.0, "me\0x"),
+        ]);
+        assert_eq!(
+            text.written(0..usize::MAX),
+            "La Acción final \ninfor-\nme x"
+        );
+        // The space after a word is not chosen with it.
+        assert_eq!(text.written(3..9), "Acción");
+        assert_eq!(text.written(3..10), "Acción fi");
+        // One space is enough, before or after the gap.
+        let spaced = read(&[(0.0, 10.0, "a "), (30.0, 10.0, "b"), (60.0, 10.0, " c")]);
+        assert_eq!(spaced.written(0..9), "a b c");
+        assert_eq!((text.written(5..5), text.written(90..99)), ("", ""));
+        assert_eq!(PageText::default().written(0..9), "");
+    }
+
+    #[test]
+    fn a_place_is_between_two_letters() {
+        let text = read(&[(0.0, 10.0, "abcd"), (0.0, 22.0, "ef")]);
+        for (x, y, expected) in [
+            (-50.0, 8.0, 0),
+            (1.0, 8.0, 0),
+            (4.0, 8.0, 1),
+            (11.0, 8.0, 2),
+            // After the end of each line.
+            (60.0, 8.0, 4),
+            (60.0, 20.0, 6),
+            (0.0, 20.0, 4),
+            // Under everything.
+            (1.0, 90.0, 4),
+        ] {
+            assert_eq!(text.place_at(x, y), Some(expected), "{x} {y}");
+        }
+        assert!(text.is_over(1.0, 8.0) && text.is_over(21.0, 8.0));
+        assert!(!text.is_over(60.0, 8.0) && !text.is_over(1.0, 90.0));
+        assert_eq!(PageText::default().place_at(1.0, 1.0), None);
+    }
+
+    #[test]
+    fn places_follow_turned_text() {
+        // Upwards.
+        let mut reader = TextReader::default();
+        for (i, letter) in ["a", "b", "c"].into_iter().enumerate() {
+            let y = 100.0 - i as f64 * 5.0;
+            let matrix = Matrix([0.0, -10.0, -10.0, 0.0, 50.0, y]);
+            reader.add(letter, &matrix, 0.5, false);
+        }
+        let text = reader.finish();
+        let places = [99.0, 96.0, 91.0, 86.0].map(|y| text.place_at(45.0, y));
+        assert_eq!(places, [Some(0), Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn words_and_lines_are_around_a_place() {
+        let text = read(&[(0.0, 10.0, "uno, dos"), (0.0, 22.0, "tres")]);
+        for (x, y, word, line) in [
+            (7.0, 8.0, "uno", "uno, dos"),
+            (16.0, 8.0, ",", "uno, dos"),
+            (39.0, 8.0, "dos", "uno, dos"),
+            (1.0, 20.0, "tres", "tres"),
+        ] {
+            assert_eq!(text.written(text.word_at(x, y)), word);
+            assert_eq!(text.written(text.line_at(x, y)), line);
+        }
+        assert_eq!(PageText::default().word_at(1.0, 1.0), 0..0);
+        assert_eq!(PageText::default().line_at(1.0, 1.0), 0..0);
+    }
+
+    #[test]
+    fn chosen_letters_have_a_box_in_each_line() {
+        let text = read(&[(0.0, 10.0, "abcd"), (0.0, 22.0, "ef")]);
+        let boxes = text.boxes(2..usize::MAX);
+        let sides: Vec<(f32, f32)> = boxes.iter().map(|area| (area.left, area.right)).collect();
+        assert_eq!(sides, [(10.0, 20.0), (0.0, 10.0)]);
+        assert!(text.boxes(3..3).is_empty());
+    }
+
+    #[test]
+    fn boxes_of_lines_do_not_overlap() {
+        // The second line starts under the end of the first one.
+        let text = read(&[(0.0, 10.0, "ab"), (5.0, 20.0, "cdef")]);
+        let boxes = text.boxes(0..usize::MAX);
+        let area = |left, top, right, bottom| Area {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert_eq!(
+            boxes,
+            [area(0.0, 1.5, 10.0, 11.5), area(5.0, 11.5, 25.0, 22.2)]
+        );
+        assert_eq!(text.find(&query("ab cd"))[0].len(), 2);
     }
 
     #[test]

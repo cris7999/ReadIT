@@ -1,18 +1,23 @@
 //! An open document: where the user is in it and how it is shown.
 
+mod selecting;
 mod side;
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use eframe::egui::{
     Color32, Context, CursorIcon, InputState, OpenUrl, Painter, Pos2, Rect, ScrollArea, Sense, Ui,
     Vec2, scroll_area::ScrollSource,
 };
-use readit_render::page_text::{Area, Query};
+use readit_render::page_text::{Area, PageText, Query};
 
 use crate::command::Command;
 use crate::drawings::{Drawings, name};
 use crate::guide::{Goal, Heading, Spot};
 use crate::layout::{GAP, Layout, Position, zoomed_offset};
 use crate::search::Search;
+use crate::selection::Selection;
 use crate::theme::{FOUND, FOUND_CURRENT, LINK, PAGE_SHADOW};
 use crate::view::{Screen, View, Wish};
 use crate::worker::{Event, SearchOrder, Worker};
@@ -60,6 +65,11 @@ pub struct OpenFile {
     outline: Vec<Heading>,
     pub search: Option<Search>,
     pub drawings: Drawings,
+    /// Of the pages in sight, once they are read.
+    texts: HashMap<usize, Arc<PageText>>,
+    pub selection: Option<Selection>,
+    /// The pointer is choosing text.
+    is_selecting: bool,
     /// The thumbnails in sight in this frame.
     thumbnail_wishes: Vec<Wish>,
     /// The page that the thumbnails show as the current one.
@@ -85,6 +95,9 @@ impl OpenFile {
             outline: Vec::new(),
             search: None,
             drawings: Drawings::default(),
+            texts: HashMap::new(),
+            selection: None,
+            is_selecting: false,
             thumbnail_wishes: Vec::new(),
             marked_page: None,
         }
@@ -96,6 +109,10 @@ impl OpenFile {
             match event {
                 Event::Drawn(wish, result) => self.drawings.receive(ctx, wish, result),
                 Event::Outline(outline) => self.outline = outline,
+                Event::Read(page, text) => {
+                    self.texts.insert(page, text);
+                }
+                Event::Copied(text) => ctx.copy_text(text),
                 Event::Searched(id, page, matches) => {
                     if let Some(search) = &mut self.search {
                         finds_first |= search.receive(id, page, matches);
@@ -276,6 +293,8 @@ impl OpenFile {
             }
             Command::Back => self.retrace(true),
             Command::Forward => self.retrace(false),
+            Command::Copy => self.copy(),
+            Command::SelectAll => self.select_all(),
             Command::NextMatch => self.choose_match(Search::next),
             Command::PreviousMatch => self.choose_match(Search::previous),
             Command::ScreenDown => self.scroll_to(offset.y + screen),
@@ -374,6 +393,7 @@ impl OpenFile {
         let mut wishes = self.view.wishes(&self.layout, screen);
         wishes.append(&mut self.thumbnail_wishes);
         if let Some(request) = self.drawings.need(wishes) {
+            self.texts.retain(|page, _| request.has_open(*page));
             self.worker.ask(request);
         }
     }
@@ -405,20 +425,27 @@ impl OpenFile {
         let pixels_per_point = ui.ctx().pixels_per_point();
         // On whole pixels, so that lines stay sharp.
         let snap = |value: f32| (value * pixels_per_point).round() / pixels_per_point;
-        let mut goal = None;
-        for page in self.view.visible_pages(&self.layout) {
+        let place = |page: usize| {
             let corner = self.view.page_corner(&self.layout, page);
             let corner = origin + Vec2::new(corner.x as f32, corner.y as f32);
             let corner = corner.to_vec2();
             let corner = Vec2::new(snap(corner.x), snap(corner.y)).to_pos2();
             let (width, height) = self.layout.page_size(page);
             let size = Vec2::new((width * zoom) as f32, (height * zoom) as f32);
-            let area = Rect::from_min_size(corner, size);
+            (page, Rect::from_min_size(corner, size))
+        };
+        let pages: Vec<(usize, Rect)> = self.view.visible_pages(&self.layout).map(place).collect();
+        // Under the links, which take their clicks.
+        self.select(ui, &pages);
+        let mut goal = None;
+        for (page, area) in pages {
+            let (corner, size) = (area.min, area.size());
             let painter = ui.painter();
             painter.add(PAGE_SHADOW.as_shape(area, 0.0));
             self.drawings.paint_page(painter, page, corner, size);
             self.drawings.paint_detail(painter, page, corner, zoom);
             self.paint_matches(painter, page, corner);
+            self.paint_selection(painter, page, corner);
             goal = self.show_link(ui, page, corner).or(goal);
         }
         if let Some(goal) = goal {
