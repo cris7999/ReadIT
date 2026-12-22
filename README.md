@@ -59,7 +59,8 @@ CreationDate:   2024-04-01 11:58:12 UTC
 
 Lee tablas `xref` clásicas, *cross-reference streams* y *object streams*
 (PDF 1.5+), archivos con actualizaciones incrementales e híbridos
-(`/XRefStm`), y el filtro FlateDecode con predictores PNG. Todavía no
+(`/XRefStm`), y el filtro FlateDecode con predictores PNG. Si la `xref` está
+rota, la reconstruye buscando los objetos por todo el archivo. Todavía no
 descifra PDFs cifrados: lo indica y no muestra sus metadatos.
 
 ## Documentación

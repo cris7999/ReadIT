@@ -67,10 +67,13 @@ otro lector (pypdf) sobre los PDF de prueba públicos de
 [pdf.js](https://github.com/mozilla/pdf.js) (`test/pdfs`), muchos rotos a
 propósito. El corpus no se guarda en el repo.
 
-Resultado del 2026-12-22, sobre 1133 archivos: en 1075 coinciden las páginas,
+Resultado del 2026-12-22, sobre 1133 archivos: en 1093 coinciden las páginas,
 y también el tamaño y la rotación de la primera (sin contar los cifrados).
-Ningún cierre inesperado. pypdf abre 27 que `readit` todavía no lee: la mayoría
-tienen la `xref` u otra parte rota y hay que reconstruirlos; 4 están cifrados.
+Ningún cierre inesperado. Otros 18 los abre `readit` y no pypdf. pypdf abre 9
+que `readit` todavía no lee: 4 cifrados y 5 con otras partes dañadas.
+
+Para probar la reconstrucción de la `xref` se quita además el `startxref` a los
+1093 archivos que coinciden: todos dan las mismas páginas que con su `xref`.
 
 > **Importante (WSL + app de Claude):** con la carpeta abierta como
 > `\\wsl.localhost\ubuntu\home\cris\ReadIT`, la app pierde el acceso (error

@@ -18,6 +18,7 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Incremental update** | Cambios añadidos al final del archivo con su propia `xref` y trailer, que enlazan con la anterior mediante `/Prev`. |
 | **Cross-reference stream** | Desde PDF 1.5, la `xref` guardada como stream comprimido (`/Type /XRef`): filas binarias de anchos `/W`, numeradas según `/Index`. Su diccionario hace también de trailer. |
 | **Hybrid file** | Archivo con tabla `xref` clásica y, en `/XRefStm`, una cross-reference stream con los objetos que la tabla clásica marca como libres. |
+| **Rebuilt xref** | Tabla que ReadIT crea cuando la `xref` está rota: recorre el archivo buscando cada `N G obj`, los trailers y los object streams. |
 
 ## Objetos
 
