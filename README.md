@@ -3,9 +3,9 @@
 Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
-> Estado: **M2 — hecho**. Lee la estructura de un PDF (`readit info`) y dibuja
-> los trazados y rellenos de sus páginas (`readit render`). El texto llega en M4
-> y las imágenes en M5.
+> Estado: **M3 — hecho**. Ya hay ventana: abre un PDF, se desplaza por sus
+> páginas y hace zoom. De momento dibuja trazados y rellenos; el texto llega en
+> M4 y las imágenes en M5.
 
 ## Arquitectura
 
@@ -40,11 +40,13 @@ detrás de interfaces que permiten sustituirlos.
   (tintas planas, `Indexed`, `Lab`, perfiles ICC). Hoy `readit render` avisa de
   lo que falta en cada página.
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
+- **Zoom muy alto:** a partir de 8192 píxeles por lado la página se estira en vez
+  de dibujarse de nuevo; los mosaicos llegan en M6.
 - **Filtros:** ASCIIHex, ASCII85, LZW y RunLength.
 
 ## Compilar
 
-Requisitos: Rust estable, 1.89 o posterior (`rustup`).
+Requisitos: Rust estable, 1.95 o posterior (`rustup`).
 
 ```sh
 cargo build --workspace
@@ -52,6 +54,24 @@ bash scripts/check.sh   # formato, clippy y tests: lo mismo que ejecuta la CI
 ```
 
 ## Uso
+
+La ventana:
+
+```sh
+cargo run --release -p readit-app -- documento.pdf
+```
+
+| Para… | |
+|---|---|
+| Abrir un archivo | Botón «Abrir…», Ctrl+O o arrastrarlo a la ventana |
+| Zoom | Ctrl + rueda, Ctrl + `+` / `-` |
+| Ajustar al ancho | Ctrl + 0 |
+| Moverse | Rueda, Av Pág / Re Pág, Inicio / Fin, o escribir el número de página |
+
+En Linux, el botón «Abrir…» necesita `xdg-desktop-portal` o `zenity`; WSL no
+suele traerlos, pero se puede pasar el archivo como argumento.
+
+La terminal:
 
 ```sh
 cargo run --release -p readit-cli -- info documento.pdf

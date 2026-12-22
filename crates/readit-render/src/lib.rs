@@ -14,4 +14,4 @@ mod resources;
 mod state;
 pub mod vello;
 
-pub use interpreter::display_list;
+pub use interpreter::{display_list, page_size};

@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cris7999/ReadIT"
 
@@ -23,3 +23,7 @@ miniz_oxide = "0.9.1"
 png = "0.18.1"
 # Draws paths on the CPU with several threads; forbids unsafe code.
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
+# The window. Linux libraries are loaded when it runs, not needed to build.
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+# The dialog that asks for a file.
+rfd = "0.18.0"

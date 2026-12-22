@@ -67,6 +67,12 @@ fn display_list_within(doc: &Document, page: &Page, max_parts: usize) -> Result<
     })
 }
 
+/// The width and height of `page` as shown, in points.
+pub fn page_size(page: &Page) -> (f64, f64) {
+    let (width, height, _) = page_space(page);
+    (width, height)
+}
+
 /// The size of the page as shown, and the matrix that takes its coordinates
 /// there: crop box corner at the origin, `y` downwards, rotation applied.
 fn page_space(page: &Page) -> (f64, f64, Matrix) {
@@ -745,6 +751,16 @@ mod tests {
             ((list.width, list.height), sketch(&list)[0].clone())
         };
         let line = |points: &str| format!("stroke {BLACK} {points}");
+        let doc = Document::from_bytes(pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /MediaBox [0 0 100 200] /Rotate 90 >>",
+        ]))
+        .expect("should open");
+        assert_eq!(
+            page_size(&doc.pages().expect("one page")[0]),
+            (200.0, 100.0)
+        );
         assert_eq!(corner(0), ((80.0, 160.0), line("M0,160 L1,158")));
         assert_eq!(corner(90), ((160.0, 80.0), line("M0,0 L2,1")));
         assert_eq!(corner(180), ((80.0, 160.0), line("M80,0 L79,2")));
