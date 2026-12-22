@@ -65,6 +65,10 @@ mutantes cazados; de los supervivientes vistos solo queda el límite
 `MAX_STRETCH` de `vello.rs`, sin un test que lo necesite). Desde ahora se usa solo
 sobre las funciones de más riesgo (`-F`), para no frenar el trabajo.
 
+**Estado al cerrar M3 (2026-12-22):** mismos límites. Los tests de la ventana la
+ejecutan entera sin pantalla (`egui::Context::run_ui`), con teclas y archivos de
+verdad; además se comprobó en la pantalla de WSL.
+
 ## Corpus de PDF reales
 
 Los tests usan sobre todo PDF generados por nosotros, así que no detectan lo que

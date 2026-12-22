@@ -642,6 +642,17 @@ mod tests {
     }
 
     #[test]
+    fn each_kind_of_missing_drawing_has_its_name() {
+        use Skipped::*;
+        let all = [
+            Text, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
+        ];
+        let names: BTreeSet<&str> = all.into_iter().map(name).collect();
+        assert_eq!(names.len(), all.len());
+        assert!(names.iter().all(|name| !name.is_empty()));
+    }
+
+    #[test]
     fn a_document_without_pages_opens() {
         let file = TestFile::with_pages(0);
         let mut window = Window::open(&file);
