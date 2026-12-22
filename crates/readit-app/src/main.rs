@@ -5,9 +5,11 @@
 
 mod command;
 mod drawings;
+mod guide;
 mod icon;
 mod layout;
 mod open_file;
+mod search;
 #[cfg(test)]
 mod test_file;
 mod theme;
@@ -26,7 +28,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("ReadIT")
             .with_inner_size([1000.0, 800.0])
-            .with_min_inner_size([560.0, 360.0]),
+            .with_min_inner_size([660.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(

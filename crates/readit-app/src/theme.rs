@@ -83,6 +83,12 @@ fn set(style: &mut Style, mut visuals: Visuals, palette: &Palette) {
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
 }
 
+/// Over what a search finds, and over the match chosen. Pages are white.
+pub const FOUND: Color32 = Color32::from_rgba_unmultiplied_const(255, 208, 0, 90);
+pub const FOUND_CURRENT: Color32 = Color32::from_rgba_unmultiplied_const(255, 120, 0, 130);
+/// Over the link under the pointer.
+pub const LINK: Color32 = Color32::from_rgba_unmultiplied_const(37, 99, 235, 36);
+
 /// Around each page, so that it stands out from the canvas.
 pub const PAGE_SHADOW: Shadow = Shadow {
     offset: [0, 1],

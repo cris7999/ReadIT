@@ -6,6 +6,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::document::Document;
+use crate::lookup::{entry, sub_dictionary};
 use crate::object::{Dictionary, Object, ObjectId};
 use crate::page::{Page, Rect};
 use crate::page_tree::rect;
@@ -177,26 +178,27 @@ impl Navigator {
             Object::Integer(number) => usize::try_from(*number).ok()?,
             _ => return None,
         };
-        if page >= self.pages.len() {
-            return None;
-        }
-        let number = |index: usize| match resolve(doc, place.get(index)?) {
-            Object::Integer(number) => Some(number as f64),
-            Object::Real(number) if number.is_finite() => Some(number),
-            _ => None,
-        };
-        let kind = place.get(1).map(|kind| resolve(doc, kind));
-        let (left, top) = match &kind {
-            Some(Object::Name(kind)) => match kind.as_bytes() {
-                b"XYZ" => (number(2), number(3)),
-                b"FitH" | b"FitBH" => (None, number(2)),
-                b"FitV" | b"FitBV" => (number(2), None),
-                b"FitR" => (number(2), number(5)),
-                _ => (None, None),
-            },
-            _ => (None, None),
-        };
-        Some(Place { page, left, top })
+        let (left, top) = left_top(doc, place);
+        (page < self.pages.len()).then_some(Place { page, left, top })
+    }
+}
+
+/// What a place says about where in its page it is.
+fn left_top(doc: &Document, place: &[Object]) -> (Option<f64>, Option<f64>) {
+    let number = |index: usize| match resolve(doc, place.get(index)?) {
+        Object::Integer(number) => Some(number as f64),
+        Object::Real(number) if number.is_finite() => Some(number),
+        _ => None,
+    };
+    let Some(Object::Name(kind)) = place.get(1).map(|kind| resolve(doc, kind)) else {
+        return (None, None);
+    };
+    match kind.as_bytes() {
+        b"XYZ" => (number(2), number(3)),
+        b"FitH" | b"FitBH" => (None, number(2)),
+        b"FitV" | b"FitBV" => (number(2), None),
+        b"FitR" => (number(2), number(5)),
+        _ => (None, None),
     }
 }
 
@@ -266,18 +268,6 @@ fn catalog(doc: &Document) -> Dictionary {
 
 fn resolve(doc: &Document, object: &Object) -> Object {
     doc.resolve(object).unwrap_or(Object::Null)
-}
-
-fn entry(doc: &Document, dict: &Dictionary, key: &str) -> Object {
-    dict.get(key)
-        .map_or(Object::Null, |value| resolve(doc, value))
-}
-
-fn sub_dictionary(doc: &Document, dict: &Dictionary, key: &str) -> Dictionary {
-    match entry(doc, dict, key) {
-        Object::Dictionary(found) => found,
-        _ => Dictionary::new(),
-    }
 }
 
 fn is_name(object: &Object, name: &[u8]) -> bool {

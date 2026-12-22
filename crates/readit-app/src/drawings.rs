@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 use readit_render::display_list::Skipped;
 
+use crate::guide::Link;
 use crate::view::{Part, Slot, Wish};
 use crate::worker::{Drawing, Request};
 
@@ -21,14 +22,14 @@ pub struct Drawings {
 }
 
 enum Shown {
-    Page(TextureHandle, Vec<Skipped>),
+    Page(TextureHandle, Vec<Skipped>, Vec<Link>),
     Problem(String),
 }
 
 impl Shown {
     fn pixels(&self) -> usize {
         match self {
-            Shown::Page(texture, _) => texture.resolution().iter().product(),
+            Shown::Page(texture, ..) => texture.resolution().iter().product(),
             Shown::Problem(_) => 0,
         }
     }
@@ -50,10 +51,14 @@ impl Drawings {
             return;
         }
         let shown = match result {
-            Ok(Drawing { image, missing }) => {
+            Ok(Drawing {
+                image,
+                missing,
+                links,
+            }) => {
                 let name = format!("page {}", wish.page);
                 let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
-                Shown::Page(texture, missing)
+                Shown::Page(texture, missing, links)
             }
             Err(problem) => Shown::Problem(problem),
         };
@@ -106,11 +111,19 @@ impl Drawings {
         pages
             .filter_map(|page| self.shown.get(&(page, Slot::Whole)))
             .flat_map(|(_, shown)| match shown {
-                Shown::Page(_, missing) => missing.as_slice(),
+                Shown::Page(_, missing, _) => missing.as_slice(),
                 Shown::Problem(_) => &[],
             })
             .copied()
             .collect()
+    }
+
+    /// The links of a page, if it is drawn.
+    pub fn links(&self, page: usize) -> &[Link] {
+        match self.shown.get(&(page, Slot::Whole)) {
+            Some((_, Shown::Page(_, _, links))) => links,
+            _ => &[],
+        }
     }
 
     /// Paints a page of `size` points at `corner`: white until it is drawn,
@@ -118,7 +131,7 @@ impl Drawings {
     pub fn paint_page(&self, painter: &Painter, page: usize, corner: Pos2, size: Vec2) {
         let whole = Rect::from_min_size(corner, size);
         match self.shown.get(&(page, Slot::Whole)) {
-            Some((_, Shown::Page(texture, _))) => {
+            Some((_, Shown::Page(texture, ..))) => {
                 let exact = texture.resolution_vec2() / painter.pixels_per_point();
                 let is_exact = (exact - size).abs().max_elem() * painter.pixels_per_point() <= 1.0;
                 let area = if is_exact { exact } else { size };
@@ -143,7 +156,7 @@ impl Drawings {
     /// Paints over a page the part drawn apart, if there is one. `zoom` are
     /// the points of the window in one of the document.
     pub fn paint_detail(&self, painter: &Painter, page: usize, corner: Pos2, zoom: f64) {
-        let Some((wish, Shown::Page(texture, _))) = self.shown.get(&(page, Slot::Detail)) else {
+        let Some((wish, Shown::Page(texture, ..))) = self.shown.get(&(page, Slot::Detail)) else {
             return;
         };
         let Part::Detail(area) = wish.part else {
@@ -157,7 +170,7 @@ impl Drawings {
 
     pub fn paint_thumbnail(&self, painter: &Painter, page: usize, area: Rect) {
         match self.shown.get(&(page, Slot::Thumbnail)) {
-            Some((_, Shown::Page(texture, _))) => paint_texture(painter, texture, area),
+            Some((_, Shown::Page(texture, ..))) => paint_texture(painter, texture, area),
             _ => {
                 painter.rect_filled(area, 0.0, Color32::WHITE);
             }
@@ -173,7 +186,7 @@ impl Drawings {
     #[cfg(test)]
     pub fn drawn(&self, page: usize, slot: Slot) -> Option<(Wish, [usize; 2])> {
         match self.shown.get(&(page, slot))? {
-            (wish, Shown::Page(texture, _)) => Some((*wish, texture.resolution())),
+            (wish, Shown::Page(texture, ..)) => Some((*wish, texture.resolution())),
             (wish, Shown::Problem(_)) => Some((*wish, [0; 2])),
         }
     }
@@ -212,6 +225,7 @@ mod tests {
         Ok(Drawing {
             image: ColorImage::filled([side, side], Color32::WHITE),
             missing: Vec::new(),
+            links: Vec::new(),
         })
     }
 

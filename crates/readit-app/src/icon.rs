@@ -16,6 +16,11 @@ const ICON: f32 = 16.0;
 pub enum Icon {
     Thumbnails,
     Open,
+    Back,
+    Search,
+    Close,
+    Up,
+    Down,
     Previous,
     Next,
     Minus,
@@ -71,6 +76,20 @@ pub fn draw(painter: &Painter, icon: Icon, area: Rect, stroke: Stroke) {
             (15.0, 13.0),
             (1.0, 13.0),
         ]),
+        Icon::Back => {
+            line(&[(14.0, 8.0), (2.0, 8.0)]);
+            line(&[(7.0, 3.0), (2.0, 8.0), (7.0, 13.0)]);
+        }
+        Icon::Search => {
+            painter.circle_stroke(at((7.0, 7.0)), 4.8 * unit, stroke);
+            line(&[(10.5, 10.5), (14.5, 14.5)]);
+        }
+        Icon::Close => {
+            line(&[(3.5, 3.5), (12.5, 12.5)]);
+            line(&[(12.5, 3.5), (3.5, 12.5)]);
+        }
+        Icon::Up => line(&[(3.0, 10.5), (8.0, 5.5), (13.0, 10.5)]),
+        Icon::Down => line(&[(3.0, 5.5), (8.0, 10.5), (13.0, 5.5)]),
         Icon::Previous => line(&[(10.0, 3.0), (5.0, 8.0), (10.0, 13.0)]),
         Icon::Next => line(&[(6.0, 3.0), (11.0, 8.0), (6.0, 13.0)]),
         Icon::Minus => line(&[(3.0, 8.0), (13.0, 8.0)]),

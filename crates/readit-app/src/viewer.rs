@@ -5,14 +5,15 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui::{
     self, Align, Align2, Area, CentralPanel, Color32, Context, FontId, Frame, Grid, Id, Key,
-    Layout as Direction, Margin, Modal, Order, Panel, Pos2, Rect, RichText, Stroke, TextEdit, Ui,
-    UiBuilder, Vec2, ViewportCommand,
+    Layout as Direction, Margin, Modal, Modifiers, Order, Panel, Pos2, Rect, RichText, Stroke,
+    TextEdit, Ui, UiBuilder, Vec2, ViewportCommand,
 };
 
 use crate::command::{Command, HELP, command};
 use crate::icon::{self, BUTTON, Icon};
 use crate::layout::Layout;
-use crate::open_file::{ACTUAL_SIZE, OpenFile, THUMBNAILS_WIDTH, Zoom, canvas};
+use crate::open_file::{ACTUAL_SIZE, OpenFile, Zoom, canvas};
+use crate::search::Search;
 use crate::theme::BAR;
 use crate::worker::{Event, Worker};
 
@@ -25,10 +26,37 @@ pub struct Viewer {
     state: State,
     /// Where the dialog to choose a file leaves it, while it is open.
     dialog: Option<Receiver<Option<PathBuf>>>,
-    shows_thumbnails: bool,
+    shows_side: bool,
+    side: Side,
+    /// The field to search must take the keyboard in the next frame.
+    calls_search: bool,
     shows_help: bool,
     is_full_screen: bool,
     page_field: PageField,
+}
+
+/// What the panel on the left shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Side {
+    #[default]
+    Thumbnails,
+    Outline,
+}
+
+impl Side {
+    fn width(self) -> f32 {
+        match self {
+            Side::Thumbnails => 176.0,
+            Side::Outline => 270.0,
+        }
+    }
+
+    fn command(self) -> Command {
+        match self {
+            Side::Thumbnails => Command::Thumbnails,
+            Side::Outline => Command::Outline,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -69,9 +97,10 @@ impl Viewer {
             self.show_panels(ui);
         }
         let frame = Frame::new().fill(canvas(ui));
-        CentralPanel::no_frame()
+        let document = CentralPanel::no_frame()
             .frame(frame)
             .show(ui, |ui| self.show_document(ui));
+        self.show_search(ui, document.response.rect);
         if self.is_full_screen {
             self.show_floating_bar(ui);
         }
@@ -113,17 +142,14 @@ impl Viewer {
             }
         }
         if let State::Open(file) = &mut self.state {
-            file.receive_drawings(ctx);
+            file.receive_events(ctx);
         }
     }
 
     fn receive_keys(&mut self, ui: &mut Ui) {
-        // Arrows and spaces are of the field or button that has the keyboard.
-        if ui.ctx().egui_wants_keyboard_input() {
-            return;
-        }
+        let has_keyboard = !ui.ctx().egui_wants_keyboard_input();
         let pressed = |modifiers, key| ui.input_mut(|input| input.consume_key(modifiers, key));
-        if let Some(command) = command(pressed) {
+        if let Some(command) = command(has_keyboard, pressed) {
             self.run(command, ui.ctx());
         }
     }
@@ -136,16 +162,42 @@ impl Viewer {
                 }
             }
             Command::ChoosePage => self.page_field = PageField::Called,
-            Command::Thumbnails => self.shows_thumbnails = !self.shows_thumbnails,
+            Command::Thumbnails => self.toggle_side(Side::Thumbnails),
+            Command::Outline => self.toggle_side(Side::Outline),
+            Command::Search => self.open_search(),
             Command::FullScreen => self.set_full_screen(!self.is_full_screen, ctx),
             Command::Leave if self.shows_help => self.shows_help = false,
-            Command::Leave => self.set_full_screen(false, ctx),
+            Command::Leave => {
+                if !self.close_search() {
+                    self.set_full_screen(false, ctx);
+                }
+            }
             Command::Help => self.shows_help = !self.shows_help,
             _ => {
                 if let State::Open(file) = &mut self.state {
                     file.run(command);
                 }
             }
+        }
+    }
+
+    fn toggle_side(&mut self, side: Side) {
+        self.shows_side = !self.shows_side || self.side != side;
+        self.side = side;
+    }
+
+    fn open_search(&mut self) {
+        if let State::Open(file) = &mut self.state {
+            file.open_search();
+            self.calls_search = true;
+        }
+    }
+
+    /// Whether there was one to close.
+    fn close_search(&mut self) -> bool {
+        match &mut self.state {
+            State::Open(file) => file.close_search(),
+            _ => false,
         }
     }
 
@@ -168,13 +220,46 @@ impl Viewer {
         let State::Open(file) = &mut self.state else {
             return;
         };
-        Panel::left("thumbnails")
+        let side = &mut self.side;
+        Panel::left("side")
             .frame(Frame::new().fill(fill))
             .resizable(false)
-            .exact_size(THUMBNAILS_WIDTH)
-            .show_collapsible(ui, &mut self.shows_thumbnails, |ui| {
-                file.show_thumbnails(ui);
+            .exact_size(side.width())
+            .show_collapsible(ui, &mut self.shows_side, |ui| {
+                show_tabs(ui, side);
+                match side {
+                    Side::Thumbnails => file.show_thumbnails(ui),
+                    Side::Outline => file.show_outline(ui),
+                }
             });
+    }
+
+    /// The search goes over the document, so that it does not move.
+    fn show_search(&mut self, ui: &Ui, document: Rect) {
+        let State::Open(file) = &mut self.state else {
+            return;
+        };
+        let pages = file.layout.page_count();
+        let Some(search) = &mut file.search else {
+            return;
+        };
+        let is_called = std::mem::take(&mut self.calls_search);
+        let area = Area::new(Id::unique("search"))
+            .order(Order::Middle)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(document.right_top() + Vec2::new(-16.0, 12.0));
+        let shown = area.show(ui.ctx(), |ui| {
+            let frame = Frame::popup(ui.style()).inner_margin(Margin::symmetric(8, 5));
+            let row = |ui: &mut Ui| show_search_box(ui, search, pages, is_called);
+            frame.show(ui, |ui| ui.horizontal(row).inner).inner
+        });
+        let (is_new, asked) = shown.inner;
+        if is_new {
+            file.restart_search();
+        }
+        if let Some(command) = asked {
+            self.run(command, ui.ctx());
+        }
     }
 
     /// In full screen the bar comes when the pointer goes to the top.
@@ -203,97 +288,73 @@ impl Viewer {
 
     fn show_bar(&mut self, ui: &mut Ui) {
         let bar = ui.max_rect();
-        let is_open = matches!(self.state, State::Open(_));
-        let mut asked = None;
-        let mut control = |ui: &mut Ui, icon, tip, is_on, command| {
-            if icon::button(ui, icon, tip, is_on).clicked() {
-                asked = Some(command);
-            }
-        };
-        let row = |left: f32, right: f32, direction: Direction| {
-            let area = Rect::from_x_y_ranges(left..=right.max(left), bar.y_range());
+        let row = |left: f32, direction: Direction| {
+            let area = Rect::from_x_y_ranges(left..=bar.right(), bar.y_range());
             UiBuilder::new().max_rect(area).layout(direction)
         };
         let to_right = Direction::left_to_right(Align::Center);
         let to_left = Direction::right_to_left(Align::Center);
-        let left = ui.scope_builder(row(bar.left(), bar.right(), to_right), |ui| {
-            if is_open {
-                let is_on = self.shows_thumbnails;
-                control(
-                    ui,
-                    Icon::Thumbnails,
-                    "Miniaturas (F4)",
-                    is_on,
-                    Command::Thumbnails,
-                );
-            }
-            control(ui, Icon::Open, "Abrir (Ctrl+O)", false, Command::Open);
-        });
-        if let State::Open(file) = &mut self.state {
-            let start = (bar.center().x - MIDDLE / 2.0).max(left.response.rect.right() + 8.0);
-            let page_field = &mut self.page_field;
-            ui.scope_builder(row(start, bar.right(), to_right), |ui| {
-                control(
-                    ui,
-                    Icon::Previous,
-                    "Página anterior (flecha izquierda)",
-                    false,
-                    Command::PreviousPage,
-                );
-                page_field.show(ui, file);
-                control(
-                    ui,
-                    Icon::Next,
-                    "Página siguiente (flecha derecha)",
-                    false,
-                    Command::NextPage,
-                );
-                ui.add_space(16.0);
-                control(ui, Icon::Minus, "Alejar (Ctrl −)", false, Command::ZoomOut);
-                let zoom = format!("{:.0} %", file.view.zoom / ACTUAL_SIZE * 100.0);
-                let size = Vec2::new(PAGE_FIELD, BUTTON);
-                ui.add_sized(size, egui::Label::new(zoom).selectable(false));
-                control(ui, Icon::Plus, "Acercar (Ctrl +)", false, Command::ZoomIn);
-            });
-        }
-        let is_full_screen = self.is_full_screen;
-        let start = bar.right() - 6.0 * BUTTON;
-        ui.scope_builder(row(start, bar.right(), to_left), |ui| {
-            control(ui, Icon::Help, "Ayuda (F1)", false, Command::Help);
-            let State::Open(file) = &self.state else {
-                return;
-            };
-            let tip = "Pantalla completa (F11)";
-            control(
-                ui,
-                Icon::FullScreen,
-                tip,
-                is_full_screen,
-                Command::FullScreen,
-            );
-            let is_on = file.zoom == Zoom::FitPage;
-            control(
-                ui,
-                Icon::FitPage,
-                "Página entera (Ctrl+0)",
-                is_on,
-                Command::FitPage,
-            );
-            let is_on = file.zoom == Zoom::FitWidth;
-            control(
-                ui,
-                Icon::FitWidth,
-                "Ajustar al ancho (Ctrl+2)",
-                is_on,
-                Command::FitWidth,
-            );
-            if let Some(missing) = file.missing() {
-                show_warning(ui, &format!("Sin dibujar todavía: {missing}"));
-            }
-        });
+        let left = ui.scope_builder(row(bar.left(), to_right), |ui| self.show_left(ui));
+        let right = ui.scope_builder(row(bar.left(), to_left), |ui| self.show_right(ui));
+        // In the center, if there is space.
+        let end = right.response.rect.left() - MIDDLE - 8.0;
+        let start = (bar.center().x - MIDDLE / 2.0).min(end);
+        let start = start.max(left.response.rect.right() + 8.0);
+        let middle = ui.scope_builder(row(start, to_right), |ui| self.show_middle(ui));
+        let asked = left.inner.or(middle.inner).or(right.inner);
         if let Some(command) = asked {
             self.run(command, ui.ctx());
         }
+    }
+
+    /// The panel and the file.
+    fn show_left(&self, ui: &mut Ui) -> Option<Command> {
+        let State::Open(file) = &self.state else {
+            return control(ui, Command::Open, false);
+        };
+        let side = control(ui, self.side.command(), self.shows_side);
+        let open = control(ui, Command::Open, false);
+        let back = file
+            .can_go_back()
+            .then(|| control(ui, Command::Back, false))
+            .flatten();
+        side.or(open).or(back)
+    }
+
+    /// The page and the zoom.
+    fn show_middle(&mut self, ui: &mut Ui) -> Option<Command> {
+        let State::Open(file) = &mut self.state else {
+            return None;
+        };
+        let previous = control(ui, Command::PreviousPage, false);
+        self.page_field.show(ui, file);
+        let next = control(ui, Command::NextPage, false);
+        ui.add_space(16.0);
+        let out = control(ui, Command::ZoomOut, false);
+        let zoom = format!("{:.0} %", file.view.zoom / ACTUAL_SIZE * 100.0);
+        let size = Vec2::new(PAGE_FIELD, BUTTON);
+        ui.add_sized(size, egui::Label::new(zoom).selectable(false));
+        let closer = control(ui, Command::ZoomIn, false);
+        previous.or(next).or(out).or(closer)
+    }
+
+    /// How to see the document, from the right.
+    fn show_right(&self, ui: &mut Ui) -> Option<Command> {
+        let help = control(ui, Command::Help, self.shows_help);
+        let State::Open(file) = &self.state else {
+            return help;
+        };
+        let asked = [
+            (Command::FullScreen, self.is_full_screen),
+            (Command::FitPage, file.zoom == Zoom::FitPage),
+            (Command::FitWidth, file.zoom == Zoom::FitWidth),
+            (Command::Search, file.search.is_some()),
+        ]
+        .map(|(command, is_on)| control(ui, command, is_on));
+        if let Some(missing) = file.missing() {
+            show_warning(ui, &format!("Sin dibujar todavía: {missing}"));
+        }
+        asked.into_iter().flatten().next().or(help)
     }
 
     fn show_document(&mut self, ui: &mut Ui) {
@@ -335,15 +396,113 @@ impl Viewer {
     }
 }
 
+/// The button of `command`, which is asked if it is clicked.
+fn control(ui: &mut Ui, command: Command, is_on: bool) -> Option<Command> {
+    let (icon, tip) = match command {
+        Command::Open => (Icon::Open, "Abrir (Ctrl+O)"),
+        Command::Thumbnails | Command::Outline => {
+            (Icon::Thumbnails, "Miniaturas e índice (F4 y F5)")
+        }
+        Command::Back => (Icon::Back, "Volver a donde estabas (Alt+Izquierda)"),
+        Command::PreviousPage => (Icon::Previous, "Página anterior (Izquierda)"),
+        Command::NextPage => (Icon::Next, "Página siguiente (Derecha)"),
+        Command::ZoomOut => (Icon::Minus, "Alejar (Ctrl −)"),
+        Command::ZoomIn => (Icon::Plus, "Acercar (Ctrl +)"),
+        Command::Search => (Icon::Search, "Buscar (Ctrl+F)"),
+        Command::PreviousMatch => (Icon::Up, "Anterior (Mayús+F3)"),
+        Command::NextMatch => (Icon::Down, "Siguiente (F3)"),
+        Command::Leave => (Icon::Close, "Cerrar (Esc)"),
+        Command::FitWidth => (Icon::FitWidth, "Ajustar al ancho (Ctrl+2)"),
+        Command::FitPage => (Icon::FitPage, "Página entera (Ctrl+0)"),
+        Command::FullScreen => (Icon::FullScreen, "Pantalla completa (F11)"),
+        _ => (Icon::Help, "Ayuda (F1)"),
+    };
+    icon::button(ui, icon, tip, is_on)
+        .clicked()
+        .then_some(command)
+}
+
+/// Lets the user choose what the panel shows.
+fn show_tabs(ui: &mut Ui, side: &mut Side) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.selectable_value(side, Side::Thumbnails, "Páginas");
+        ui.selectable_value(side, Side::Outline, "Índice");
+    });
+    ui.add_space(4.0);
+}
+
+/// The field, how many matches there are and the buttons. Whether the text
+/// changed, and what was asked.
+fn show_search_box(
+    ui: &mut Ui,
+    search: &mut Search,
+    pages: usize,
+    is_called: bool,
+) -> (bool, Option<Command>) {
+    let field = TextEdit::singleline(&mut search.text)
+        .id(Id::unique("search field"))
+        .hint_text("Buscar")
+        .frame(Frame::NONE)
+        .desired_width(190.0)
+        .min_size(Vec2::new(0.0, BUTTON))
+        .align(Align2::LEFT_CENTER)
+        // It keeps the keyboard, to go on to the next match.
+        .return_key(None);
+    let mut output = field.show(ui);
+    let response = output.response.response.clone();
+    if is_called {
+        response.request_focus();
+        select_all(ui, &mut output, &search.text);
+    }
+    let is_new = response.changed();
+    let has_keyboard = response.has_focus() || response.lost_focus();
+    let keys = [
+        (Modifiers::NONE, Key::Escape, Command::Leave),
+        (Modifiers::SHIFT, Key::Enter, Command::PreviousMatch),
+        (Modifiers::NONE, Key::Enter, Command::NextMatch),
+    ];
+    let asked = keys.into_iter().find_map(|(modifiers, key, command)| {
+        let is_asked = has_keyboard && ui.input_mut(|input| input.consume_key(modifiers, key));
+        is_asked.then_some(command)
+    });
+    let status = egui::Label::new(search_status(search, pages)).selectable(false);
+    ui.add_sized(Vec2::new(96.0, BUTTON), status);
+    let buttons = [Command::PreviousMatch, Command::NextMatch, Command::Leave]
+        .map(|command| control(ui, command, false));
+    (is_new, asked.or(buttons.into_iter().flatten().next()))
+}
+
+/// How the search goes, in a document with `pages`.
+fn search_status(search: &Search, pages: usize) -> String {
+    if search.text.trim().is_empty() {
+        return String::new();
+    }
+    let is_done = search.pages_read() >= pages;
+    match (search.position(), search.count()) {
+        (Some(position), count) if is_done => format!("{position} de {count}"),
+        (Some(position), count) => format!("{position} de {count}…"),
+        (None, _) if is_done => "Sin resultados".into(),
+        (None, _) => "Buscando…".into(),
+    }
+}
+
+/// Selects what a field has, to replace it by writing.
+fn select_all(ui: &Ui, output: &mut egui::text_edit::TextEditOutput, text: &str) {
+    let start = egui::text::CCursor::new(0);
+    let end = egui::text::CCursor::new(text.chars().count());
+    let all = egui::text::CCursorRange::two(start, end);
+    output.state.cursor.set_char_range(Some(all));
+    let id = output.response.response.id;
+    output.state.clone().store(ui.ctx(), id);
+}
+
 impl PageField {
     /// Shows the current page and goes to the one that is written.
     fn show(&mut self, ui: &mut Ui, file: &mut OpenFile) {
         let count = file.layout.page_count();
-        let current = if count == 0 {
-            0
-        } else {
-            file.current_page() + 1
-        };
+        let current = (file.current_page() + 1).min(count);
         let mut text = match self {
             PageField::Editing(text) => std::mem::take(text),
             _ => current.to_string(),
@@ -353,24 +512,19 @@ impl PageField {
             .align(Align2::CENTER_CENTER)
             .desired_width(PAGE_FIELD - 8.0);
         let mut output = field.show(ui);
-        let response = &output.response.response;
+        let response = output.response.response.clone();
         let is_called = matches!(self, PageField::Called);
         if is_called {
             response.request_focus();
         }
         if is_called || response.gained_focus() {
             // What is written replaces the number.
-            let all = egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(text.chars().count()),
-            );
-            output.state.cursor.set_char_range(Some(all));
-            output.state.store(ui.ctx(), response.id);
+            select_all(ui, &mut output, &text);
         }
         *self = if response.lost_focus() {
             let is_accepted = ui.input(|input| input.key_pressed(Key::Enter));
             if let Some(page) = written_page(&text, count).filter(|_| is_accepted) {
-                file.go_to_page(page);
+                file.jump_to_page(page);
             }
             PageField::Idle
         } else if is_called || response.has_focus() {
@@ -465,7 +619,7 @@ mod tests {
     use crate::open_file::{MIN_ZOOM, ZOOM_STEP};
     use crate::test_file::TestFile;
     use crate::view::{Part, Slot, Wish};
-    use eframe::egui::{Modifiers, PointerButton, RawInput, Shape, epaint::ClippedShape};
+    use eframe::egui::{PointerButton, RawInput, Shape, epaint::ClippedShape};
     use std::time::{Duration, Instant};
 
     /// The viewer in a window of 700 × 500 points that nobody sees.
@@ -723,7 +877,7 @@ mod tests {
         window.wait(|window| window.file().drawings.drawn(2, Slot::Thumbnail).is_some());
         // They come from the left, little by little.
         window.wait(|window| window.file().view.size.x < 550.0);
-        window.click(Pos2::new(THUMBNAILS_WIDTH / 2.0, 300.0));
+        window.click(Pos2::new(Side::Thumbnails.width() / 2.0, 330.0));
         assert_eq!(window.top_page(), Some(1));
         // The arrows still turn pages after a click.
         window.press(NONE, Key::ArrowRight);
@@ -737,7 +891,7 @@ mod tests {
         let mut window = Window::drawn(&TestFile::with_pages(5));
         let y = BAR / 2.0;
         window.click(Pos2::new(8.0 + BUTTON / 2.0, y));
-        assert!(window.viewer.shows_thumbnails);
+        assert!(window.viewer.shows_side);
         window.click(Pos2::new(8.0 + BUTTON / 2.0, y));
         window.click(Pos2::new(
             350.0 - MIDDLE / 2.0 + BUTTON * 1.5 + PAGE_FIELD,
@@ -749,6 +903,103 @@ mod tests {
         assert!(window.viewer.shows_help);
         window.press(NONE, Key::Escape);
         assert!(!window.viewer.shows_help);
+    }
+
+    #[test]
+    fn the_outline_goes_to_its_places() {
+        let mut window = Window::drawn(&TestFile::with_guide());
+        window.press(NONE, Key::F5);
+        window.wait(|window| window.text().contains("Parte|Capítulo"));
+        window.wait(|window| window.file().view.size.x < 435.0);
+        // The rows start below the bar and the tabs.
+        let row = |number: f32| BAR + 40.0 + 28.0 * number;
+        window.click(Pos2::new(150.0, row(1.5)));
+        assert_eq!(window.top_page(), Some(3));
+        // The arrow closes what is inside.
+        window.click(Pos2::new(18.0, row(0.5)));
+        assert_eq!(window.top_page(), Some(3));
+        window.frame(Vec::new());
+        assert!(!window.text().contains("Capítulo"), "{}", window.text());
+        window.click(Pos2::new(150.0, row(0.5)));
+        assert_eq!(window.top_page(), Some(1));
+        let mut window = Window::drawn(&TestFile::with_pages(1));
+        window.press(NONE, Key::F5);
+        window.wait(|window| window.text().contains("no tiene índice"));
+    }
+
+    #[test]
+    fn links_are_followed_and_there_is_a_way_back() {
+        let mut window = Window::drawn(&TestFile::with_guide());
+        window.press(NONE, Key::ArrowDown);
+        let place = window.file().view.offset;
+        assert!(!window.file().can_go_back());
+        window.click(Pos2::new(300.0, 300.0));
+        let there = window.file().view.offset;
+        let expected = window.file().layout.corner(4).y + 100.0 - GAP;
+        let y = there.y / window.file().view.zoom;
+        assert!((y - expected).abs() < 0.1, "{y} is not {expected}");
+        window.press(Modifiers::ALT, Key::ArrowLeft);
+        assert!((window.file().view.offset.y - place.y).abs() < 0.1);
+        window.press(Modifiers::ALT, Key::ArrowRight);
+        assert!((window.file().view.offset.y - there.y).abs() < 0.1);
+        // The other pages have no links.
+        window.click(Pos2::new(300.0, 300.0));
+        assert!((window.file().view.offset.y - there.y).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_search_goes_from_one_match_to_the_next() {
+        let mut window = Window::drawn(&TestFile::with_guide());
+        window.press(CTRL, Key::F);
+        window.frame(vec![egui::Event::Text("CANCION".into())]);
+        window.wait(|window| window.text().contains("1 de 1") && !window.text().contains('…'));
+        window.wait(Window::is_drawn);
+        assert_eq!(window.file().current_page(), 2);
+        // The keyboard stays in the field, and what is written replaces it.
+        window.press(CTRL, Key::F);
+        window.frame(vec![egui::Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: CTRL,
+        }]);
+        window.frame(vec![egui::Event::Text("s".into())]);
+        // In dos, tres and seis, which has two.
+        window.wait(|window| window.text().contains("1 de 4") && !window.text().contains('…'));
+        window.wait(Window::is_drawn);
+        assert_eq!(window.file().current_page(), 1);
+        for (modifiers, status, page) in [
+            (NONE, "2 de 4", 2),
+            (NONE, "3 de 4", 5),
+            (NONE, "4 de 4", 5),
+            (NONE, "1 de 4", 1),
+            (Modifiers::SHIFT, "4 de 4", 5),
+        ] {
+            window.press(modifiers, Key::Enter);
+            window.frame(Vec::new());
+            assert!(window.text().contains(status), "{}", window.text());
+            assert_eq!(window.file().current_page(), page, "{status}");
+        }
+        // Other keys work too while the field has the keyboard.
+        window.press(NONE, Key::F3);
+        window.frame(Vec::new());
+        assert!(window.text().contains("1 de 4"), "{}", window.text());
+        window.press(NONE, Key::Escape);
+        window.frame(Vec::new());
+        assert!(window.file().search.is_none());
+        // Back to where the search started.
+        window.press(Modifiers::ALT, Key::ArrowLeft);
+        assert_eq!(window.top_page(), Some(0));
+    }
+
+    #[test]
+    fn a_search_without_results_says_so() {
+        let mut window = Window::drawn(&TestFile::with_guide());
+        window.press(CTRL, Key::F);
+        window.frame(vec![egui::Event::Text("nada".into())]);
+        window.wait(|window| window.text().contains("Sin resultados"));
+        assert_eq!(window.top_page(), Some(0));
     }
 
     #[test]

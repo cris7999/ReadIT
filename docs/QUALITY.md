@@ -73,6 +73,11 @@ verdad; además se comprobó en la pantalla de WSL.
 dos `run` (16,0 y 13,3), que reparten las órdenes, y `icon::draw` (12,0). Los
 tres son un `match` con una línea por caso. No se han pasado mutantes.
 
+**Estado al añadir índice, enlaces y búsqueda (2026-12-22):** los dos `run`,
+`control` y `icon::draw` siguen por encima de CRAP 10 por lo mismo: un `match` con
+una línea por orden o icono. dryer no encuentra duplicados. La búsqueda se
+comparó con PDFium en 555 archivos. No se han pasado mutantes.
+
 **Estado al cerrar M5 (2026-12-22):** tres funciones quedan por encima de CRAP
 10: `filter` (14,0) y `Jpeg2000::decode` (13,0), con el 100 % cubierto, y
 `Painter::draw` (10,5). La primera y la última son un `match` con una línea por

@@ -1,16 +1,21 @@
 //! An open document: where the user is in it and how it is shown.
 
+mod side;
+
 use eframe::egui::{
-    Align2, Color32, Context, CursorIcon, FontId, InputState, Rect, ScrollArea, Sense, Stroke,
-    StrokeKind, Ui, Vec2, scroll_area::ScrollSource,
+    Color32, Context, CursorIcon, InputState, OpenUrl, Painter, Pos2, Rect, ScrollArea, Sense, Ui,
+    Vec2, scroll_area::ScrollSource,
 };
+use readit_render::page_text::{Area, Query};
 
 use crate::command::Command;
 use crate::drawings::{Drawings, name};
+use crate::guide::{Goal, Heading, Spot};
 use crate::layout::{GAP, Layout, Position, zoomed_offset};
-use crate::theme::PAGE_SHADOW;
-use crate::view::{Part, Screen, View, Wish};
-use crate::worker::{Event, Worker};
+use crate::search::Search;
+use crate::theme::{FOUND, FOUND_CURRENT, LINK, PAGE_SHADOW};
+use crate::view::{Screen, View, Wish};
+use crate::worker::{Event, SearchOrder, Worker};
 
 /// Points of the window in a point of the document at 100 %: a point is
 /// 1/72 of an inch, and those of the window 1/96.
@@ -21,11 +26,11 @@ pub const ZOOM_STEP: f64 = 1.25;
 /// How far the up and down keys move, in points of the window.
 const LINE: f64 = 60.0;
 
-/// The largest size of a thumbnail, and the space for its number.
-const THUMBNAIL: Vec2 = Vec2::new(112.0, 150.0);
-const NUMBER: f64 = 18.0;
-/// The width of the panel of thumbnails.
-pub const THUMBNAILS_WIDTH: f32 = 152.0;
+/// Most places to go back to.
+const MAX_HISTORY: usize = 100;
+/// What is found stays this far from the sides of the window, in its points:
+/// the search box is over the top.
+const MARGIN: f64 = 72.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Zoom {
@@ -46,8 +51,14 @@ pub struct OpenFile {
     pub view: View,
     /// Where to go in the next frame, if not where the user scrolls.
     target: Option<Position>,
-    /// The page to go to once the zoom is known.
-    target_page: Option<usize>,
+    /// The place to go to once the zoom is known.
+    target_spot: Option<Spot>,
+    /// Where the user was before each jump, in points of the document.
+    back: Vec<Position>,
+    /// Where the user was before going back.
+    forward: Vec<Position>,
+    outline: Vec<Heading>,
+    pub search: Option<Search>,
     pub drawings: Drawings,
     /// The thumbnails in sight in this frame.
     thumbnail_wishes: Vec<Wish>,
@@ -57,14 +68,9 @@ pub struct OpenFile {
 
 impl OpenFile {
     pub fn new(worker: Worker, layout: Layout) -> Self {
-        let sizes = (0..layout.page_count()).map(|page| {
-            let (width, height) = layout.page_size(page);
-            let scale = thumbnail_scale(width, height);
-            (width * scale, height * scale + NUMBER)
-        });
         Self {
             worker,
-            thumbnails: Layout::new(sizes.collect()),
+            thumbnails: side::thumbnails(&layout),
             layout,
             zoom: Zoom::FitWidth,
             view: View {
@@ -73,18 +79,34 @@ impl OpenFile {
                 zoom: ACTUAL_SIZE,
             },
             target: None,
-            target_page: None,
+            target_spot: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            outline: Vec::new(),
+            search: None,
             drawings: Drawings::default(),
             thumbnail_wishes: Vec::new(),
             marked_page: None,
         }
     }
 
-    pub fn receive_drawings(&mut self, ctx: &Context) {
+    pub fn receive_events(&mut self, ctx: &Context) {
+        let mut finds_first = false;
         for event in self.worker.events.try_iter() {
-            if let Event::Drawn(wish, result) = event {
-                self.drawings.receive(ctx, wish, result);
+            match event {
+                Event::Drawn(wish, result) => self.drawings.receive(ctx, wish, result),
+                Event::Outline(outline) => self.outline = outline,
+                Event::Searched(id, page, matches) => {
+                    if let Some(search) = &mut self.search {
+                        finds_first |= search.receive(id, page, matches);
+                    }
+                }
+                // Only while the file opens.
+                Event::Opened(_) | Event::Failed(_) => {}
             }
+        }
+        if finds_first {
+            self.show_match();
         }
     }
 
@@ -99,10 +121,137 @@ impl OpenFile {
         (!names.is_empty()).then(|| names.join(", "))
     }
 
-    pub fn go_to_page(&mut self, page: usize) {
+    fn go_to_page(&mut self, page: usize) {
         if page < self.layout.page_count() {
-            self.target_page = Some(page);
+            self.target_spot = Some(Spot {
+                page,
+                x: 0.0,
+                y: 0.0,
+            });
         }
+    }
+
+    /// Goes to a page that may be far, to come back later.
+    pub fn jump_to_page(&mut self, page: usize) {
+        self.leave();
+        self.go_to_page(page);
+    }
+
+    /// Goes where a link leads.
+    fn follow(&mut self, goal: Goal, ctx: &Context) {
+        match goal {
+            Goal::Spot(spot) => {
+                self.leave();
+                self.target_spot = Some(spot);
+            }
+            Goal::Web(address) => ctx.open_url(OpenUrl::new_tab(address)),
+        }
+    }
+
+    fn here(&self) -> Position {
+        let View { offset, zoom, .. } = self.view;
+        Position {
+            x: offset.x / zoom,
+            y: offset.y / zoom,
+        }
+    }
+
+    /// Remembers this place, since the user goes to another one.
+    fn leave(&mut self) {
+        let here = self.here();
+        if self.back.last() != Some(&here) {
+            self.back.push(here);
+        }
+        if self.back.len() > MAX_HISTORY {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    /// Goes to where the user was before a jump, or before coming back.
+    fn retrace(&mut self, goes_back: bool) {
+        let here = self.here();
+        let (from, to) = if goes_back {
+            (&mut self.back, &mut self.forward)
+        } else {
+            (&mut self.forward, &mut self.back)
+        };
+        if let Some(place) = from.pop() {
+            to.push(here);
+            let zoom = self.view.zoom;
+            self.target = Some(Position {
+                x: place.x * zoom,
+                y: place.y * zoom,
+            });
+        }
+    }
+
+    /// Opens the search, if it is not.
+    pub fn open_search(&mut self) {
+        if self.search.is_none() {
+            self.leave();
+            self.search = Some(Search::new(self.current_page()));
+        }
+    }
+
+    /// Whether there was one to close.
+    pub fn close_search(&mut self) -> bool {
+        self.worker.search(None);
+        self.search.take().is_some()
+    }
+
+    /// Searches again, since the text changed.
+    pub fn restart_search(&mut self) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        search.restart();
+        self.worker
+            .search(Query::new(&search.text).map(|query| SearchOrder {
+                id: search.id,
+                query,
+                start: search.start,
+            }));
+    }
+
+    fn choose_match(&mut self, choose: fn(&mut Search)) {
+        if let Some(search) = &mut self.search {
+            choose(search);
+        }
+        self.show_match();
+    }
+
+    /// Moves so that the match chosen is seen.
+    fn show_match(&mut self) {
+        let found = self.search.as_ref().and_then(Search::current);
+        let Some((page, [first, ..])) = found.map(|(page, found)| (page, found.as_slice())) else {
+            return;
+        };
+        let View { offset, size, zoom } = self.view;
+        let corner = self.view.page_corner(&self.layout, page);
+        let place = |offset: f64, size: f32, start: f64, from: f32, to: f32| {
+            let (from, to) = (start + f64::from(from) * zoom, start + f64::from(to) * zoom);
+            let size = f64::from(size);
+            let is_seen = from >= offset + MARGIN && to <= offset + size - MARGIN;
+            // Above the middle, to see more of what follows.
+            if is_seen {
+                offset
+            } else {
+                (from - size * 0.4).max(0.0)
+            }
+        };
+        self.target = Some(Position {
+            x: if self.layout.width() * zoom > f64::from(size.x) {
+                place(offset.x, size.x, corner.x, first.left, first.right)
+            } else {
+                offset.x
+            },
+            y: place(offset.y, size.y, corner.y, first.top, first.bottom),
+        });
     }
 
     pub fn run(&mut self, command: Command) {
@@ -117,8 +266,18 @@ impl OpenFile {
                 }
             }
             Command::PreviousPage => self.go_to_page(self.layout.page_before(top, middle)),
-            Command::FirstPage => self.scroll_to(0.0),
-            Command::End => self.scroll_to(self.layout.height() * zoom),
+            Command::FirstPage => {
+                self.leave();
+                self.scroll_to(0.0);
+            }
+            Command::End => {
+                self.leave();
+                self.scroll_to(self.layout.height() * zoom);
+            }
+            Command::Back => self.retrace(true),
+            Command::Forward => self.retrace(false),
+            Command::NextMatch => self.choose_match(Search::next),
+            Command::PreviousMatch => self.choose_match(Search::previous),
             Command::ScreenDown => self.scroll_to(offset.y + screen),
             Command::ScreenUp => self.scroll_to(offset.y - screen),
             Command::LineDown => self.scroll_to(offset.y + LINE),
@@ -134,7 +293,9 @@ impl OpenFile {
             // These are of the window.
             Command::Open
             | Command::ChoosePage
+            | Command::Search
             | Command::Thumbnails
+            | Command::Outline
             | Command::FullScreen
             | Command::Leave
             | Command::Help => {}
@@ -190,8 +351,8 @@ impl OpenFile {
         let window = ui.available_rect_before_wrap();
         self.zoom_with_pointer(ui, window);
         self.fit(window.size(), ui.spacing().scroll.allocated_width());
-        if let Some(page) = self.target_page.take() {
-            self.scroll_to((self.layout.corner(page).y - GAP) * self.view.zoom);
+        if let Some(spot) = self.target_spot.take() {
+            self.scroll_to((self.layout.corner(spot.page).y + spot.y - GAP) * self.view.zoom);
         }
         let mut area = ScrollArea::both()
             .auto_shrink(false)
@@ -244,7 +405,7 @@ impl OpenFile {
         let pixels_per_point = ui.ctx().pixels_per_point();
         // On whole pixels, so that lines stay sharp.
         let snap = |value: f32| (value * pixels_per_point).round() / pixels_per_point;
-        let painter = ui.painter();
+        let mut goal = None;
         for page in self.view.visible_pages(&self.layout) {
             let corner = self.view.page_corner(&self.layout, page);
             let corner = origin + Vec2::new(corner.x as f32, corner.y as f32);
@@ -253,86 +414,65 @@ impl OpenFile {
             let (width, height) = self.layout.page_size(page);
             let size = Vec2::new((width * zoom) as f32, (height * zoom) as f32);
             let area = Rect::from_min_size(corner, size);
+            let painter = ui.painter();
             painter.add(PAGE_SHADOW.as_shape(area, 0.0));
             self.drawings.paint_page(painter, page, corner, size);
             self.drawings.paint_detail(painter, page, corner, zoom);
+            self.paint_matches(painter, page, corner);
+            goal = self.show_link(ui, page, corner).or(goal);
+        }
+        if let Some(goal) = goal {
+            self.follow(goal, ui.ctx());
         }
     }
 
-    /// Small pages to move through the document.
-    pub fn show_thumbnails(&mut self, ui: &mut Ui) {
-        let area = ScrollArea::vertical().auto_shrink(false);
-        area.show_viewport(ui, |ui, view| self.show_thumbnails_in(ui, view));
-    }
-
-    fn show_thumbnails_in(&mut self, ui: &mut Ui, view: Rect) {
-        ui.set_width(ui.available_width());
-        ui.set_height(self.thumbnails.height() as f32);
-        let content = ui.min_rect();
-        let current = self.current_page();
-        let cell = |page: usize| {
-            let (width, height) = self.thumbnails.page_size(page);
-            let corner = self.thumbnails.corner(page);
-            let corner = Vec2::new(content.width() / 2.0 + corner.x as f32, corner.y as f32);
-            Rect::from_min_size(content.min + corner, Vec2::new(width as f32, height as f32))
+    fn paint_matches(&self, painter: &Painter, page: usize, corner: Pos2) {
+        let Some(search) = &self.search else {
+            return;
         };
-        if self.marked_page != Some(current) && current < self.thumbnails.page_count() {
-            let around = cell(current).expand(GAP as f32);
-            ui.scroll_to_rect(around, None);
-        }
-        let mut chosen = None;
-        let visible = self
-            .thumbnails
-            .visible(view.min.y.into(), view.max.y.into());
-        for page in visible.clone() {
-            let cell = cell(page);
-            let mut sheet = cell;
-            sheet.max.y -= NUMBER as f32;
-            let response = ui.interact(cell, ui.scope_id().with(page), Sense::click());
-            if response.clicked() {
-                chosen = Some(page);
+        for (found, is_current) in search.in_page(page) {
+            let color = if is_current { FOUND_CURRENT } else { FOUND };
+            for area in found {
+                let area = placed(area, corner, self.view.zoom).expand(1.0);
+                painter.rect_filled(area, 2.0, color);
             }
-            let painter = ui.painter();
-            self.drawings.paint_thumbnail(painter, page, sheet);
-            let visuals = ui.visuals();
-            let is_current = page == current;
-            let (outline, color) = if is_current {
-                let accent = visuals.selection.stroke.color;
-                (Stroke::new(2.0, accent), accent)
-            } else if response.hovered() {
-                let color = visuals.widgets.hovered.fg_stroke.color;
-                (Stroke::new(1.0, color), color)
-            } else {
-                (visuals.window_stroke, visuals.text_color())
-            };
-            painter.rect_stroke(sheet, 2.0, outline, StrokeKind::Outside);
-            let below = sheet.center_bottom() + Vec2::new(0.0, 5.0);
-            let number = (page + 1).to_string();
-            let font = FontId::proportional(11.0);
-            painter.text(below, Align2::CENTER_TOP, number, font, color);
         }
-        self.marked_page = Some(current);
-        if let Some(page) = chosen {
-            self.go_to_page(page);
+    }
+
+    /// The link under the pointer; where it leads if it is clicked.
+    fn show_link(&self, ui: &Ui, page: usize, corner: Pos2) -> Option<Goal> {
+        let links = self.drawings.links(page);
+        let pointer = ui.input(|input| input.pointer.latest_pos())?;
+        let place = |area: &Area| placed(area, corner, self.view.zoom);
+        // The last one is over the others.
+        let index = links
+            .iter()
+            .rposition(|link| place(&link.area).contains(pointer))?;
+        let link = &links[index];
+        let area = place(&link.area);
+        let id = ui.scope_id().with((page, index));
+        let response = ui.interact(area, id, Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(area, 2.0, LINK);
         }
-        let pixels_per_point = f64::from(ui.ctx().pixels_per_point());
-        self.thumbnail_wishes = visible
-            .map(|page| {
-                let (width, height) = self.layout.page_size(page);
-                Wish {
-                    page,
-                    scale: thumbnail_scale(width, height) * pixels_per_point,
-                    part: Part::Thumbnail,
-                }
-            })
-            .collect();
+        let tip = match &link.goal {
+            Goal::Spot(spot) => format!("Ir a la página {}", spot.page + 1),
+            Goal::Web(address) => address.clone(),
+        };
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        let is_clicked = response.clicked();
+        response.on_hover_text(tip);
+        is_clicked.then(|| link.goal.clone())
     }
 }
 
-/// How much smaller the thumbnail of a page is.
-fn thumbnail_scale(width: f64, height: f64) -> f64 {
-    let fit = |most: f32, size: f64| f64::from(most) / size.max(1.0);
-    fit(THUMBNAIL.x, width).min(fit(THUMBNAIL.y, height))
+/// Where a part of a page is in the window, with the page at `corner`.
+fn placed(area: &Area, corner: Pos2, zoom: f64) -> Rect {
+    let zoom = zoom as f32;
+    Rect::from_min_max(
+        corner + Vec2::new(area.left, area.top) * zoom,
+        corner + Vec2::new(area.right, area.bottom) * zoom,
+    )
 }
 
 /// The color behind the pages.

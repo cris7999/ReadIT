@@ -53,6 +53,9 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **MediaBox / CropBox** | Rectángulos que definen el tamaño físico de la página y la zona visible. |
 | **Resources** | Diccionario con lo que usa el contenido de la página: fuentes, imágenes y otros objetos gráficos. |
 | **Content stream** | Stream con los operadores de dibujo de una página (`m`, `l`, `re`, `f`, `Tj`, …). |
+| **Outline / heading** | El índice del documento (`/Outlines`) y cada una de sus líneas. |
+| **Link** | Zona de una página que lleva a otro sitio al hacer clic (`/Subtype /Link`). |
+| **Target / place** | A dónde lleva un enlace o una línea del índice: a un lugar del documento (*destination*) o a una dirección web. |
 
 ## Renderizado
 
@@ -78,6 +81,11 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Picture** | Imagen lista para dibujar: colores y, si la tiene, opacidad. |
 | **Stencil** | Imagen de un bit que dice dónde pintar con el color actual (`/ImageMask`). |
 | **Palette** | Lista numerada de colores (`Indexed`); cada píxel guarda solo el número. |
+| **Page text** | Las letras de una página en su orden, con el lugar de cada una, para buscar en ellas. |
+| **ToUnicode** | Tabla de una fuente que dice qué carácter es cada código; sin ella hay que deducirlo. |
+| **Folded** | Texto sin mayúsculas, acentos ni variantes de comillas y guiones, para comparar. |
 | **Rasterizer** | Componente que convierte la display list en píxeles. En ReadIT está detrás de un *trait*. |
 | **Wish** | Un dibujo que la ventana necesita: página, escala y parte (entera, detalle o miniatura). |
 | **Detail** | Con mucho zoom, el trozo de la página que se ve, dibujado aparte para que sea nítido. |
+| **Goal / spot** | Lo mismo que *target* y *place*, pero en los puntos de la página tal como se ve en la ventana. |
+| **Match** | Cada vez que aparece lo que se busca. |

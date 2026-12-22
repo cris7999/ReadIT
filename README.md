@@ -4,7 +4,8 @@ Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
 > Estado: **M5 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
-> y se maneja con el teclado o con el ratón, con miniaturas y pantalla completa.
+> y se maneja con el teclado o con el ratón, con miniaturas, índice, enlaces,
+> búsqueda y pantalla completa.
 > Lo siguiente es M6, el rendimiento.
 
 ## Arquitectura
@@ -40,8 +41,7 @@ detrás de interfaces que permiten sustituirlos.
   (tintas planas, funciones de transferencia, perfiles ICC). Hoy `readit render` avisa de
   lo que falta en cada página.
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
-- **Ventana:** índice del documento, enlaces, y recordar la página donde se dejó
-  cada archivo.
+- **Ventana:** recordar la página donde se dejó cada archivo.
 - **Páginas trampa:** hay topes de trabajo y de memoria, pero una hecha a propósito
   con millones de letras o líneas aún puede tardar unos 25 s y ocupar 1,2 GB (M6).
 - **Filtros:** Brotli.
@@ -52,7 +52,9 @@ detrás de interfaces que permiten sustituirlos.
   que habría que usar las fuentes del sistema.
 - **Fuentes dañadas:** un índice de letras desordenado o con cabecera errónea deja
   letras sin dibujar (al menos 3 archivos de los 1131 de prueba).
-- **Texto:** seleccionar, copiar y buscar.
+- **Texto:** seleccionar y copiar. La búsqueda encuentra el 94 % de las palabras que
+  encuentra PDFium en los archivos de prueba; fallan sobre todo los que no dicen
+  qué letra es cada dibujo.
 
 ## Compilar
 
@@ -80,6 +82,9 @@ cargo run --release -p readit-app -- documento.pdf
 | Abrir un archivo | Botón de la carpeta, Ctrl+O o arrastrarlo a la ventana |
 | Pasar de página | Flechas derecha e izquierda |
 | Ir a una página | Ctrl+G y su número, o F4 y elegir su miniatura |
+| Buscar | Ctrl+F o la lupa; Intro o F3 para el siguiente, con Mayús para el anterior |
+| Ver el índice | F5; las flechas abren y cierran cada parte |
+| Seguir un enlace | Hacer clic en él; Alt+Izquierda para volver a donde estabas |
 | Moverse | Rueda, arrastrar, flechas arriba y abajo, Espacio, Av Pág / Re Pág, Inicio / Fin |
 | Zoom | Ctrl + rueda, Ctrl + `+` / `-` |
 | Página entera, tamaño real, ajustar al ancho | Ctrl+0, Ctrl+1, Ctrl+2 |

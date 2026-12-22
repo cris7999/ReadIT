@@ -36,6 +36,42 @@ impl TestFile {
         Self::new(&pdf(&objects))
     }
 
+    /// Six pages of 100 × 200 points that say `uno` to `seis` at the bottom.
+    /// The third one says `Canción` too. The outline leads to the pages 2 and
+    /// 4, the latter inside the former, and the whole first page is a link to
+    /// the middle of the fifth.
+    pub fn with_guide() -> Self {
+        let words = ["uno", "dos", "tres Canci\\363n", "cuatro", "cinco", "seis"];
+        let page = |i: usize| {
+            let link =
+                "/Annots [<< /Subtype /Link /Rect [0 0 100 200] /Dest [8 0 R /XYZ 0 100 0] >>]";
+            let link = if i == 0 { link } else { "" };
+            let content = i + 10;
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents {content} 0 R \
+                 /Resources << /Font << /F 3 0 R >> >> {link} >>"
+            )
+        };
+        let content = |word: &&str| {
+            let content = format!("BT /F 9 Tf 5 5 Td ({word}) Tj ET");
+            let length = content.len();
+            format!("<< /Length {length} >>\nstream\n{content}\nendstream")
+        };
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 16 0 R >>".to_string(),
+            "<< /Type /Pages /Count 6 /Kids [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_string(),
+        ];
+        objects.extend((0..6).map(page));
+        objects.extend(words.iter().map(content));
+        objects.push("<< /First 17 0 R >>".to_string());
+        objects.push("<< /Title (Parte) /Dest [5 0 R /Fit] /First 18 0 R /Count 1 >>".to_string());
+        objects.push("<< /Title (Cap\\355tulo) /Dest [7 0 R /Fit] >>".to_string());
+        let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+        Self::new(&pdf(&objects))
+    }
+
     pub fn path(&self) -> PathBuf {
         self.0.clone()
     }

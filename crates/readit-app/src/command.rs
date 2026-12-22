@@ -7,6 +7,12 @@ pub enum Command {
     Open,
     NextPage,
     PreviousPage,
+    /// To where the user was before a jump.
+    Back,
+    Forward,
+    Search,
+    NextMatch,
+    PreviousMatch,
     /// To write the number of a page.
     ChoosePage,
     FirstPage,
@@ -21,15 +27,16 @@ pub enum Command {
     FitWidth,
     FitPage,
     Thumbnails,
+    Outline,
     FullScreen,
-    /// Leaves the full screen.
+    /// Leaves the search or the full screen.
     Leave,
     Help,
 }
 
 /// Those with more modifiers go first: egui accepts a key with Shift as if
 /// it had none.
-const KEYS: [(Modifiers, Key, Command); 25] = [
+const KEYS: [(Modifiers, Key, Command); 31] = [
     (Modifiers::COMMAND, Key::O, Command::Open),
     (Modifiers::COMMAND, Key::G, Command::ChoosePage),
     (Modifiers::COMMAND, Key::Plus, Command::ZoomIn),
@@ -40,6 +47,11 @@ const KEYS: [(Modifiers, Key, Command); 25] = [
     (Modifiers::COMMAND, Key::Num2, Command::FitWidth),
     (Modifiers::COMMAND, Key::Home, Command::FirstPage),
     (Modifiers::COMMAND, Key::End, Command::End),
+    (Modifiers::COMMAND, Key::F, Command::Search),
+    (Modifiers::ALT, Key::ArrowLeft, Command::Back),
+    (Modifiers::ALT, Key::ArrowRight, Command::Forward),
+    (Modifiers::SHIFT, Key::F3, Command::PreviousMatch),
+    (Modifiers::NONE, Key::F3, Command::NextMatch),
     (Modifiers::SHIFT, Key::Space, Command::ScreenUp),
     (Modifiers::NONE, Key::Space, Command::ScreenDown),
     (Modifiers::NONE, Key::ArrowRight, Command::NextPage),
@@ -52,30 +64,46 @@ const KEYS: [(Modifiers, Key, Command); 25] = [
     (Modifiers::NONE, Key::End, Command::End),
     (Modifiers::NONE, Key::F1, Command::Help),
     (Modifiers::NONE, Key::F4, Command::Thumbnails),
+    (Modifiers::NONE, Key::F5, Command::Outline),
     (Modifiers::NONE, Key::F11, Command::FullScreen),
     (Modifiers::NONE, Key::F, Command::FullScreen),
     (Modifiers::NONE, Key::Escape, Command::Leave),
 ];
 
 /// What the help says. The font of the window has no arrows.
-pub const HELP: [(&str, &str); 13] = [
+pub const HELP: [(&str, &str); 16] = [
     ("Derecha  Izquierda", "Página siguiente y anterior"),
     ("Abajo  Arriba", "Bajar y subir un poco"),
     ("Espacio  Mayús+Espacio", "Bajar y subir una pantalla"),
     ("Inicio  Fin", "Principio y final del documento"),
     ("Ctrl+G", "Ir a una página"),
+    ("Alt+Izquierda", "Volver a donde estabas"),
+    ("Ctrl+F", "Buscar"),
+    ("F3  Mayús+F3", "Resultado siguiente y anterior"),
     ("Ctrl +  Ctrl −", "Acercar y alejar (o Ctrl y la rueda)"),
     ("Ctrl+0", "Página entera"),
     ("Ctrl+1", "Tamaño real"),
     ("Ctrl+2", "Ajustar al ancho"),
-    ("F4", "Miniaturas"),
+    ("F4  F5", "Miniaturas e índice"),
     ("F11  F", "Pantalla completa (Esc para salir)"),
     ("Ctrl+O", "Abrir otro archivo"),
     ("F1", "Esta ayuda"),
 ];
 
-/// The command whose keys were pressed.
-pub fn command(mut pressed: impl FnMut(Modifiers, Key) -> bool) -> Option<Command> {
+/// Whether a field may use the key: to write or to move in the text.
+fn is_for_fields(modifiers: Modifiers, key: Key) -> bool {
+    let is_function = matches!(key, Key::F1 | Key::F3 | Key::F4 | Key::F5 | Key::F11);
+    let moves = matches!(key, Key::Home | Key::End);
+    !is_function && (modifiers != Modifiers::COMMAND || moves)
+}
+
+/// The command whose keys were pressed. A field or a button that has the
+/// keyboard keeps the keys that mean something to it.
+pub fn command(
+    has_keyboard: bool,
+    mut pressed: impl FnMut(Modifiers, Key) -> bool,
+) -> Option<Command> {
     KEYS.into_iter()
+        .filter(|(modifiers, key, _)| has_keyboard || !is_for_fields(*modifiers, *key))
         .find_map(|(modifiers, key, command)| pressed(modifiers, key).then_some(command))
 }
