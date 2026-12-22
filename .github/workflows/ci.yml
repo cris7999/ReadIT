@@ -25,3 +25,17 @@ jobs:
       - name: Quality gate
         shell: bash
         run: bash scripts/check.sh
+
+  speed:
+    name: speed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compare with the version before
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/speed.sh "$BEFORE"

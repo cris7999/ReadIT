@@ -94,6 +94,12 @@ Por encima de CRAP 10 quedan, además de los `match` ya dichos, `Plan::step` (13
 `Navigator::place` (13,7), `into_colors` (11,0), `named_places` (10,4) y `left_top`
 (10,2). No se han pasado mutantes.
 
+**Velocidad:** `scripts/speed.sh` compara lo que hay ahora con otra versión, por
+defecto el último commit, en el mismo ordenador y por turnos. Falla si algo tarda la
+mitad más, y más de medio milisegundo. GitHub lo pasa en cada subida. Mide cuatro
+documentos hechos para ser lentos (`crates/readit-render/examples/speed.rs`); no
+mide la ventana ni la memoria.
+
 **Estado al añadir seleccionar y copiar (2026-12-22):** por encima de CRAP 10 solo
 entra otro `match` con una línea por aviso, `OpenFile::receive_events` (10,2). dryer
 no encuentra duplicados. Se eligió texto por toda la página en 1190 páginas de
