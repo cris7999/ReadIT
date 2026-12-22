@@ -20,6 +20,13 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Pure Rust, no unsafe: inflates FlateDecode streams.
 miniz_oxide = "0.9.1"
+# Encryption, by RustCrypto: AES with the instructions of the processor, and
+# the hashes that make the keys.
+aes = "0.9.4"
+md-5 = "0.11.0"
+sha2 = "0.11.3"
+# Random bytes of the system, for the keys.
+getrandom = "0.4.4"
 # Decode the formats of images; all forbid unsafe code. zune-jpeg does so
 # without its default features, which only save 4 ms in a scanned page.
 hayro-ccitt = "0.6.0"

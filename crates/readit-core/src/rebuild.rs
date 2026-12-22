@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::encryption::Decryptor;
 use crate::error::{ErrorKind, Result};
 use crate::filter;
 use crate::lexer::is_whitespace;
@@ -23,10 +24,12 @@ const MAX_REREADS: usize = 4;
 
 /// The table of the objects found in `bytes`. When an object is defined more
 /// than once, the last definition that can be read wins, as in a file with
-/// incremental updates.
-pub(crate) fn rebuild_xref(bytes: &[u8]) -> Xref {
+/// incremental updates. Without its `decryptor`, an encrypted file does not
+/// tell which objects are inside others.
+pub(crate) fn rebuild_xref(bytes: &[u8], decryptor: Option<&Decryptor>) -> Xref {
     let mut scan = Scan {
         bytes,
+        decryptor,
         entries: HashMap::new(),
         trailer: Dictionary::new(),
         catalog: None,
@@ -72,6 +75,7 @@ fn header_start(bytes: &[u8], keyword: usize) -> usize {
 
 struct Scan<'a> {
     bytes: &'a [u8],
+    decryptor: Option<&'a Decryptor>,
     entries: HashMap<u32, XrefEntry>,
     /// The trailers found so far, merged; the last one wins.
     trailer: Dictionary,
@@ -145,6 +149,12 @@ impl Scan<'_> {
 
     /// Takes from object `id` what helps to find other objects.
     fn examine(&mut self, id: ObjectId, value: IndirectValue) {
+        let is_packed =
+            matches!(&value, IndirectValue::Stream(stream) if stream.dict.has_type("ObjStm"));
+        let value = match self.decryptor {
+            Some(decryptor) if is_packed => decryptor.read(id, value),
+            _ => value,
+        };
         match value {
             IndirectValue::Stream(stream) => {
                 if stream.dict.has_type("XRef") {

@@ -209,11 +209,11 @@ fn render_tells_what_it_did_not_draw() {
 #[test]
 fn render_says_why_it_cannot() {
     let plain = drawing("", "");
-    let encrypted = drawing("", "/Encrypt << /Filter /Standard >>");
+    let encrypted = include_bytes!("../../readit-core/assets/test/aes_256.pdf").to_vec();
     let cases = [
         ("two", &plain, "2", "150", "has no page 2"),
         ("huge", &plain, "1", "1000000", "too large"),
-        ("encrypted", &encrypted, "1", "150", "is encrypted"),
+        ("encrypted", &encrypted, "1", "150", "needs a password"),
     ];
     for (name, pdf, page, dpi, reason) in cases {
         let (output, image) = render(name, pdf, page, &[dpi]);

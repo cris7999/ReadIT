@@ -15,5 +15,10 @@ workspace = true
 test-pdf = []
 
 [dependencies]
+aes.workspace = true
+getrandom.workspace = true
+md-5.workspace = true
 miniz_oxide.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
 weezl.workspace = true

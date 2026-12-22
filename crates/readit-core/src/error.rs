@@ -56,6 +56,15 @@ pub enum ErrorKind {
     InvalidObjectStream,
     /// `/Info` of the trailer is not a dictionary.
     InvalidInfo,
+    /// The file is encrypted, and the password is another one.
+    PasswordNeeded,
+    /// `/Encrypt` lacks what is needed to read the file.
+    InvalidEncryption,
+    /// The file is encrypted in a way ReadIT does not know, as with a
+    /// certificate.
+    UnsupportedEncryption,
+    /// The system gives no random bytes, which the keys need.
+    NoRandomness,
 }
 
 impl Error {

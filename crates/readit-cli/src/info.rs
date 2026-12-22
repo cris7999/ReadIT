@@ -32,15 +32,7 @@ pub fn report(doc: &Document) -> String {
         format!("{}.{}", version.major, version.minor),
     );
     let encrypted = doc.is_encrypted();
-    line(
-        &mut out,
-        "Encrypted",
-        if encrypted {
-            "yes (metadata not shown)"
-        } else {
-            "no"
-        },
-    );
+    line(&mut out, "Encrypted", if encrypted { "yes" } else { "no" });
     match doc.pages() {
         Ok(pages) => {
             line(&mut out, "Pages", pages.len());
@@ -59,9 +51,7 @@ pub fn report(doc: &Document) -> String {
         }
         Err(error) => line(&mut out, "Pages", format!("error: {error}")),
     }
-    if !encrypted {
-        metadata(doc, &mut out);
-    }
+    metadata(doc, &mut out);
     out
 }
 
@@ -208,21 +198,12 @@ mod tests {
     }
 
     #[test]
-    fn metadata_of_an_encrypted_file_is_not_shown() {
-        let bytes = pdf_with_trailer(
-            &[
-                CATALOG,
-                "<< /Type /Pages /Kids [] >>",
-                "<< /Title (secret) >>",
-            ],
-            "/Info 3 0 R /Encrypt 3 0 R",
-        );
-        let report = report_of(bytes);
-        assert!(
-            report.contains("Encrypted:      yes (metadata not shown)\n"),
-            "{report}"
-        );
-        assert!(!report.contains("secret"), "{report}");
+    fn an_encrypted_file_is_read_like_the_others() {
+        let bytes = include_bytes!("../../readit-core/assets/test/empty.pdf");
+        let report = report_of(bytes.to_vec());
+        for line in ["Encrypted:      yes\n", "Title:          Título secreto\n"] {
+            assert!(report.contains(line), "{report}");
+        }
     }
 
     #[test]

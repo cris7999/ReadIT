@@ -43,9 +43,6 @@ impl Request {
     pub fn run(&self, doc: &Document) -> Result<Option<String>, String> {
         let number = self.page;
         let pdf = self.pdf.display();
-        if doc.is_encrypted() {
-            return Err(format!("{pdf} is encrypted, which is not supported yet"));
-        }
         let pages = doc
             .pages()
             .map_err(|error| format!("cannot read the pages of {pdf}: {error}"))?;

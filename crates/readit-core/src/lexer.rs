@@ -29,7 +29,7 @@ fn is_delimiter(b: u8) -> bool {
     )
 }
 
-fn is_regular(b: u8) -> bool {
+pub(crate) fn is_regular(b: u8) -> bool {
     !is_whitespace(b) && !is_delimiter(b)
 }
 

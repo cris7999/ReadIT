@@ -20,9 +20,21 @@ pub fn parse_object(input: &[u8]) -> Result<Object> {
 
 /// Parses the indirect object `N G obj ... endobj` that starts at `offset`.
 pub fn parse_indirect(bytes: &[u8], offset: usize) -> Result<(ObjectId, IndirectValue)> {
+    parse_indirect_with(bytes, offset, &|_| None)
+}
+
+/// Finds the integer that a reference leads to, if it can.
+pub(crate) type FindInteger<'a> = dyn Fn(ObjectId) -> Option<i64> + 'a;
+
+/// Like [`parse_indirect`], for streams whose `/Length` is in another object.
+pub(crate) fn parse_indirect_with(
+    bytes: &[u8],
+    offset: usize,
+    find_length: &FindInteger,
+) -> Result<(ObjectId, IndirectValue)> {
     let mut parser = Parser::new(bytes, offset);
     let id = parser.object_header()?;
-    let value = parser.indirect_value()?;
+    let value = parser.indirect_value_with(find_length)?;
     Ok((id, value))
 }
 
@@ -63,10 +75,14 @@ impl<'a> Parser<'a> {
 
     /// What follows `N G obj`: a stream or any other object.
     pub(crate) fn indirect_value(&mut self) -> Result<IndirectValue> {
+        self.indirect_value_with(&|_| None)
+    }
+
+    fn indirect_value_with(&mut self, find_length: &FindInteger) -> Result<IndirectValue> {
         match self.object()? {
-            Object::Dictionary(dict) if self.at_keyword(b"stream") => {
-                self.stream_body(dict).map(IndirectValue::Stream)
-            }
+            Object::Dictionary(dict) if self.at_keyword(b"stream") => self
+                .stream_body(dict, find_length)
+                .map(IndirectValue::Stream),
             other => Ok(IndirectValue::Object(other)),
         }
     }
@@ -97,9 +113,15 @@ impl<'a> Parser<'a> {
         found
     }
 
-    fn stream_body(&mut self, dict: Dictionary) -> Result<Stream> {
+    fn stream_body(&mut self, dict: Dictionary, find_length: &FindInteger) -> Result<Stream> {
         let start = self.data_start();
-        let end = declared_end(self.bytes, &dict, start)
+        let length = match dict.get("Length") {
+            Some(Object::Integer(length)) => Some(*length),
+            Some(Object::Reference(id)) => find_length(*id),
+            _ => None,
+        };
+        let end = length
+            .and_then(|length| declared_end(self.bytes, length, start))
             .or_else(|| scanned_end(self.bytes, start))
             .ok_or_else(|| Error::new(start, ErrorKind::UnterminatedStream))?;
         let data = self.bytes[start..end].to_vec();
@@ -226,13 +248,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Where the data ends according to a direct `/Length`, if that is trustworthy:
+/// Where the data ends according to its `/Length`, if that is trustworthy:
 /// it must land inside the file and be followed by `endstream`.
-fn declared_end(bytes: &[u8], dict: &Dictionary, start: usize) -> Option<usize> {
-    let Some(Object::Integer(length)) = dict.get("Length") else {
-        return None;
-    };
-    let end = start.checked_add(usize::try_from(*length).ok()?)?;
+fn declared_end(bytes: &[u8], length: i64, start: usize) -> Option<usize> {
+    let end = start.checked_add(usize::try_from(length).ok()?)?;
     let rest = bytes.get(end..)?;
     let blank = rest
         .iter()
@@ -242,7 +261,7 @@ fn declared_end(bytes: &[u8], dict: &Dictionary, start: usize) -> Option<usize> 
     rest[blank..].starts_with(b"endstream").then_some(end)
 }
 
-/// Where the data ends when `/Length` is missing, indirect or wrong:
+/// Where the data ends when `/Length` is missing or wrong:
 /// just before `endstream` and its preceding end of line.
 fn scanned_end(bytes: &[u8], start: usize) -> Option<usize> {
     let keyword = b"endstream";

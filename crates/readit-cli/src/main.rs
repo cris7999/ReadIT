@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use readit_core::document::Document;
+use readit_core::error::ErrorKind as PdfError;
 
 const USAGE: &str = "\
 usage: readit info <file.pdf>
@@ -62,7 +63,10 @@ impl<'a> Command<'a> {
 fn open(path: &Path) -> Result<Document, String> {
     let shown = path.display();
     let bytes = std::fs::read(path).map_err(|error| format!("cannot read {shown}: {error}"))?;
-    Document::from_bytes(bytes).map_err(|error| format!("{shown} is not a readable PDF: {error}"))
+    Document::from_bytes(bytes).map_err(|error| match error.kind {
+        PdfError::PasswordNeeded => format!("{shown} needs a password: open it with the window"),
+        _ => format!("{shown} is not a readable PDF: {error}"),
+    })
 }
 
 /// Writes `report` to the standard output. A reader that stops early, such

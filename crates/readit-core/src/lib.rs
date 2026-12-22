@@ -6,6 +6,7 @@
 mod ascii;
 pub mod content;
 pub mod document;
+mod encryption;
 pub mod error;
 mod filter;
 pub mod image;
@@ -17,10 +18,14 @@ mod object_stream;
 pub mod page;
 mod page_tree;
 pub mod parser;
+mod protect;
 mod rebuild;
 mod run_length;
 /// Builders of small valid PDFs for tests, also for other crates' tests.
 #[cfg(any(test, feature = "test-pdf"))]
 pub mod test_pdf;
 mod text;
+mod write;
 mod xref;
+
+pub use encryption::Password;

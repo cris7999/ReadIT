@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
 use crate::lexer::{Lexer, Token};
-use crate::object::{Dictionary, IndirectValue, Name, Object, Stream};
+use crate::object::{Dictionary, IndirectValue, Name, Object, ObjectId, Stream};
 use crate::parser::{Parser, parse_indirect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,18 @@ impl Xref {
 
     pub(crate) fn get(&self, number: u32) -> Option<XrefEntry> {
         self.entries.get(&number).copied()
+    }
+
+    /// Every object, in no order.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = ObjectId> {
+        self.entries.iter().filter_map(|(number, entry)| {
+            let generation = match entry {
+                XrefEntry::Free => return None,
+                XrefEntry::InUse { generation, .. } => *generation,
+                XrefEntry::Compressed { .. } => 0,
+            };
+            Some(ObjectId::new(*number, generation))
+        })
     }
 
     pub(crate) fn trailer(&self) -> &Dictionary {
@@ -380,7 +392,6 @@ fn offset_entry(trailer: &Dictionary, key: &str, section: usize) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::ObjectId;
     use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, raw_xref_stream, update};
 
     fn kind(bytes: &[u8]) -> ErrorKind {

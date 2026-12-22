@@ -89,6 +89,22 @@ impl Dictionary {
     pub fn iter(&self) -> impl Iterator<Item = (&Name, &Object)> {
         self.0.iter()
     }
+
+    /// The same with other bytes in its strings, also in those inside, as
+    /// encryption needs: the bytes of a signature are never encrypted.
+    pub(crate) fn map_strings(self, change: &dyn Fn(&[u8]) -> Vec<u8>) -> Self {
+        let is_signature = self.get("ByteRange").is_some();
+        let is_kept = |name: &Name| is_signature && name.as_bytes() == b"Contents";
+        let entries = self.0.into_iter().map(|(name, value)| {
+            let value = if is_kept(&name) {
+                value
+            } else {
+                value.map_strings(change)
+            };
+            (name, value)
+        });
+        Self(entries.collect())
+    }
 }
 
 /// A stream: a dictionary plus raw bytes, still encoded by its `/Filter`.
@@ -121,6 +137,21 @@ pub enum Object {
     Reference(ObjectId),
 }
 
+impl Object {
+    /// See [`Dictionary::map_strings`].
+    pub(crate) fn map_strings(self, change: &dyn Fn(&[u8]) -> Vec<u8>) -> Self {
+        match self {
+            Object::String(string) => Object::String(PdfString::new(change(string.as_bytes()))),
+            Object::Array(items) => {
+                let items = items.into_iter().map(|item| item.map_strings(change));
+                Object::Array(items.collect())
+            }
+            Object::Dictionary(dict) => Object::Dictionary(dict.map_strings(change)),
+            other => other,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +165,15 @@ mod tests {
         assert!(!dict.has_type("ObjStm"));
         dict.insert(Name::new("Type"), Object::String(PdfString::new("XRef")));
         assert!(!dict.has_type("XRef"));
+    }
+
+    #[test]
+    fn strings_are_changed_everywhere_but_in_a_signature() {
+        let read = |text: &str| crate::parser::parse_object(text.as_bytes()).expect("an object");
+        let object = read("[(a) << /A (b) /B [1 (c)] >> << /ByteRange [] /Contents (d) /M (e) >>]");
+        let changed = object.map_strings(&|bytes| bytes.to_ascii_uppercase());
+        let expected = "[(A) << /A (B) /B [1 (C)] >> << /ByteRange [] /Contents (d) /M (E) >>]";
+        assert_eq!(changed, read(expected));
     }
 
     #[test]

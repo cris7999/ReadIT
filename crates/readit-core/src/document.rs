@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use crate::encryption::Decryptor;
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
 use crate::image::ImageData;
@@ -9,7 +10,7 @@ use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
 use crate::object_stream::{ObjectStream, ObjectStreams};
 use crate::page::Page;
 use crate::page_tree::collect_pages;
-use crate::parser::parse_indirect;
+use crate::parser::{parse_indirect, parse_indirect_with};
 use crate::rebuild::rebuild_xref;
 use crate::xref::{Xref, XrefEntry, load_xref};
 
@@ -39,13 +40,31 @@ pub struct Document {
     /// The table rebuilt from the objects in the file, once one is needed.
     rebuilt: OnceLock<Xref>,
     object_streams: ObjectStreams,
+    /// Only of encrypted files.
+    decryptor: Option<Decryptor>,
+}
+
+/// Whether the length of a stream may be inside an object stream.
+#[derive(Clone, Copy, PartialEq)]
+enum Lengths {
+    Anywhere,
+    /// Not for object streams themselves: one could need another without end.
+    Unpacked,
 }
 
 impl Document {
     /// Reads the header and the cross-reference table of `bytes`. If the
     /// table cannot be read, or does not lead to the pages, it is rebuilt
-    /// from the objects in the file.
+    /// from the objects in the file. An encrypted file opens if its password
+    /// is empty: then it only asks not to be changed.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::open(bytes, "")
+    }
+
+    /// Like [`Document::from_bytes`], for a file that may be encrypted with
+    /// `password`, that of the user or that of the owner. If it is another
+    /// one, the error is [`ErrorKind::PasswordNeeded`].
+    pub fn open(bytes: Vec<u8>, password: &str) -> Result<Self> {
         let version = read_header(&bytes)?;
         let (xref, error) = match load_xref(&bytes) {
             Ok(xref) => (xref, None),
@@ -57,11 +76,27 @@ impl Document {
             xref,
             rebuilt: OnceLock::new(),
             object_streams: ObjectStreams::new(filter::MAX_DECODED),
+            decryptor: None,
         };
-        if doc.has_page_tree() || doc.use_rebuilt_xref() {
+        let error = error.or(match doc.unlock(password) {
+            // The table may be right where it leads to the encryption.
+            Err(error) if error.kind == ErrorKind::InvalidEncryption => Some(error),
+            Err(error) => return Err(error),
+            Ok(()) => None,
+        });
+        if (error.is_none() && doc.has_page_tree()) || doc.use_rebuilt_xref(password)? {
             return Ok(doc);
         }
         error.map_or(Ok(doc), Err)
+    }
+
+    /// Finds the key of an encrypted file.
+    fn unlock(&mut self, password: &str) -> Result<()> {
+        let is_encrypted = !matches!(self.trailer().get("Encrypt"), None | Some(Object::Null));
+        if is_encrypted && self.decryptor.is_none() {
+            self.decryptor = Some(Decryptor::unlock(self, password)?);
+        }
+        Ok(())
     }
 
     /// Whether the catalog can be read and points to a dictionary of pages.
@@ -74,19 +109,32 @@ impl Document {
 
     /// Replaces the cross-reference table with a rebuilt one, if that one
     /// leads to the pages. Returns whether it does.
-    fn use_rebuilt_xref(&mut self) -> bool {
-        let rebuilt = self
-            .rebuilt
-            .take()
-            .unwrap_or_else(|| rebuild_xref(&self.bytes));
+    fn use_rebuilt_xref(&mut self, password: &str) -> Result<bool> {
+        let rebuilt = self.rebuilt.take();
+        let rebuilt = rebuilt.unwrap_or_else(|| rebuild_xref(&self.bytes, self.decryptor.as_ref()));
         let original = std::mem::replace(&mut self.xref, rebuilt);
         self.object_streams = ObjectStreams::new(filter::MAX_DECODED);
+        if self.decryptor.is_none() {
+            self.unlock(password)?;
+            if self.decryptor.is_some() {
+                self.xref = rebuild_xref(&self.bytes, self.decryptor.as_ref());
+            }
+        }
         let works = self.has_page_tree();
         if !works {
             self.xref = original;
             self.object_streams = ObjectStreams::new(filter::MAX_DECODED);
         }
-        works
+        Ok(works)
+    }
+
+    /// Whether something encrypted cannot be read: only what is attached.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.decryptor.as_ref().is_some_and(Decryptor::is_partial)
+    }
+
+    pub(crate) fn xref(&self) -> &Xref {
+        &self.xref
     }
 
     pub fn version(&self) -> Version {
@@ -106,17 +154,21 @@ impl Document {
                 self.packed(id.number, stream, index).map(Some)
             }
             Some(XrefEntry::Compressed { .. }) => Ok(None),
-            _ => self.get_unpacked(id),
+            _ => self.unpacked(id, Lengths::Anywhere),
         }
     }
 
     /// Like `get`, for what reading an object stream needs. Another packed
     /// object is an error: it could need that same stream, without end.
     fn get_unpacked(&self, id: ObjectId) -> Result<Option<IndirectValue>> {
+        self.unpacked(id, Lengths::Unpacked)
+    }
+
+    fn unpacked(&self, id: ObjectId, lengths: Lengths) -> Result<Option<IndirectValue>> {
         match self.xref.get(id.number) {
             Some(XrefEntry::InUse { offset, generation }) if generation == id.generation => self
-                .parse_at(id, offset)
-                .or_else(|error| self.parse_where_found(id).ok_or(error))
+                .parse_at(id, offset, lengths)
+                .or_else(|error| self.parse_where_found(id, lengths).ok_or(error))
                 .map(Some),
             Some(XrefEntry::Compressed { .. }) => {
                 Err(Error::new(0, ErrorKind::InvalidObjectStream))
@@ -125,20 +177,43 @@ impl Document {
         }
     }
 
-    fn parse_at(&self, id: ObjectId, offset: usize) -> Result<IndirectValue> {
-        let (found, value) = parse_indirect(&self.bytes, offset)?;
+    fn parse_at(&self, id: ObjectId, offset: usize, lengths: Lengths) -> Result<IndirectValue> {
+        let find_length = |id| self.length(id, lengths);
+        let (found, value) = parse_indirect_with(&self.bytes, offset, &find_length)?;
         if found != id {
             return Err(Error::new(offset, ErrorKind::ObjectIdMismatch));
         }
-        Ok(value)
+        Ok(match &self.decryptor {
+            Some(decryptor) => decryptor.read(id, value),
+            None => value,
+        })
+    }
+
+    /// The integer `id`, which is the length of a stream.
+    fn length(&self, id: ObjectId, lengths: Lengths) -> Option<i64> {
+        let value = match self.xref.get(id.number)? {
+            XrefEntry::InUse { offset, .. } => {
+                let (found, value) = parse_indirect(&self.bytes, offset).ok()?;
+                (found == id).then_some(value)?
+            }
+            XrefEntry::Compressed { stream, index } if lengths == Lengths::Anywhere => {
+                self.packed(id.number, stream, index).ok()?
+            }
+            _ => return None,
+        };
+        match value {
+            IndirectValue::Object(Object::Integer(length)) => Some(length),
+            _ => None,
+        }
     }
 
     /// Object `id`, looked for in the whole file (once) because the
     /// cross-reference table has a wrong offset for it.
-    fn parse_where_found(&self, id: ObjectId) -> Option<IndirectValue> {
-        let rebuilt = self.rebuilt.get_or_init(|| rebuild_xref(&self.bytes));
+    fn parse_where_found(&self, id: ObjectId, lengths: Lengths) -> Option<IndirectValue> {
+        let rebuild = || rebuild_xref(&self.bytes, self.decryptor.as_ref());
+        let rebuilt = self.rebuilt.get_or_init(rebuild);
         match rebuilt.get(id.number) {
-            Some(XrefEntry::InUse { offset, .. }) => self.parse_at(id, offset).ok(),
+            Some(XrefEntry::InUse { offset, .. }) => self.parse_at(id, offset, lengths).ok(),
             _ => None,
         }
     }
@@ -219,10 +294,10 @@ impl Document {
         }
     }
 
-    /// Whether the file is encrypted (`/Encrypt`). ReadIT cannot decrypt
-    /// yet, so its strings and streams are unreadable.
+    /// Whether the file is encrypted (`/Encrypt`), though here it is read as
+    /// if it were not.
     pub fn is_encrypted(&self) -> bool {
-        !matches!(self.trailer().get("Encrypt"), None | Some(Object::Null))
+        self.decryptor.is_some()
     }
 
     /// Every page, in order, with inherited attributes applied.
@@ -691,10 +766,13 @@ mod tests {
     #[test]
     fn an_update_that_omits_trailer_entries_keeps_the_older_ones() {
         let base = |extra| pdf_with_trailer(&["<< /Type /Catalog >>", "<< /Title (Old) >>"], extra);
-        let doc = open(update(base("/Info 2 0 R /Encrypt 2 0 R"), &[(3, "null")]));
+        let doc = open(update(
+            base("/Info 2 0 R /ID [(one) (two)]"),
+            &[(3, "null")],
+        ));
         let info = doc.info().expect("valid info");
         assert_eq!(info.get("Title"), Some(&string("Old")));
-        assert!(doc.is_encrypted());
+        assert!(doc.trailer().get("ID").is_some());
         assert_eq!(doc.trailer().get("Size"), Some(&Object::Integer(100)));
     }
 
@@ -728,9 +806,31 @@ mod tests {
     }
 
     #[test]
-    fn encryption_is_reported_from_the_trailer() {
+    fn a_file_without_encryption_says_so() {
         assert!(!with_trailer("/Encrypt null").is_encrypted());
-        assert!(with_trailer("/Encrypt 2 0 R").is_encrypted());
         assert!(!with_trailer("").is_encrypted());
+    }
+
+    #[test]
+    fn the_length_of_a_stream_may_be_in_another_object() {
+        // The data has an `endstream` of its own.
+        let stream =
+            |length: &str| format!("<< /Length {length} >>\nstream\na endstream b\r\nendstream");
+        let catalog = "<< /Type /Catalog >>";
+        let read = |doc: Document, number: u32| {
+            let stream = doc.stream(&Object::Reference(ObjectId::new(number, 0)));
+            stream.expect("readable").expect("a stream").data
+        };
+        let whole = b"a endstream b\r";
+        assert_eq!(
+            read(open(pdf(&[catalog, &stream("3 0 R"), "14"])), 2),
+            whole
+        );
+        let packed = modern_pdf(&[catalog, &stream("3 0 R")], &["14"]);
+        assert_eq!(read(open(packed), 2), whole);
+        for wrong in ["2 0 R", "9 0 R", "1 0 R", "null"] {
+            let doc = open(pdf(&[catalog, &stream(wrong)]));
+            assert_eq!(read(doc, 2), b"a ", "{wrong}");
+        }
     }
 }
