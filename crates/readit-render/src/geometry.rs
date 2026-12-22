@@ -40,6 +40,14 @@ impl Matrix {
         Point::new(a * point.x + c * point.y + e, b * point.x + d * point.y + f)
     }
 
+    /// The matrix that undoes this one; `None` if it flattens everything.
+    pub fn inverse(&self) -> Option<Matrix> {
+        let [a, b, c, d, e, f] = self.0;
+        let area = a * d - b * c;
+        let inverse = Matrix([d, -b, -c, a, c * f - d * e, b * e - a * f].map(|n| n / area));
+        inverse.is_finite().then_some(inverse)
+    }
+
     /// How much lengths grow, on average over all directions.
     pub fn scale(&self) -> f64 {
         let [a, b, c, d, _, _] = self.0;

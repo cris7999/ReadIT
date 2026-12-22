@@ -110,6 +110,15 @@ pub fn shown_area(page: &Page, area: &Rect) -> Area {
     ])
 }
 
+/// The box of `page` that is seen in `area`: what [`shown_area`] undoes.
+pub fn area_in_page(page: &Page, area: &Area) -> Option<Rect> {
+    let (_, _, matrix) = page_space(page);
+    let matrix = matrix.inverse()?;
+    let corner = |x: f32, y: f32| matrix.apply(Point::new(f64::from(x), f64::from(y)));
+    let (from, to) = (corner(area.left, area.top), corner(area.right, area.bottom));
+    Rect::from_corners(from.x, from.y, to.x, to.y)
+}
+
 /// The width and height of `page` as shown, in points.
 pub fn page_size(page: &Page) -> (f64, f64) {
     let (width, height, _) = page_space(page);
@@ -1378,6 +1387,19 @@ pub(crate) mod tests {
             // From its bottom left corner to its top right one.
             let line = format!("stroke 0,0,0,1 M{x},{} L{},{y}", y + 10.0, x + 20.0);
             assert_eq!(sketch(&list)[1], line, "{degrees}");
+        }
+    }
+
+    #[test]
+    fn places_come_back_from_the_window_to_the_page() {
+        for degrees in [0, 90, 180, 270] {
+            let page = format!("/CropBox [10 20 90 180] /Rotate {degrees}");
+            let doc = page_document(&page, "", &[]);
+            let pages = doc.pages().expect("pages");
+            let area = Rect::from_corners(20.0, 30.0, 50.0, 40.0).expect("finite");
+            let shown = shown_area(&pages[0], &area);
+            assert!(shown.left >= 0.0 && shown.top >= 0.0, "{degrees}");
+            assert_eq!(area_in_page(&pages[0], &shown), Some(area), "{degrees}");
         }
     }
 

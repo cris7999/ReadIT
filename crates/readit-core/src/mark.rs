@@ -1,5 +1,8 @@
 //! What a signature looks like: a drawing, some lines of text or both.
 
+/// The color of what is drawn by hand, in red, green and blue: that of a pen.
+pub const INK: [u8; 3] = [13, 26, 102];
+
 /// Most dots on each side of a picture: more are not seen in a signature.
 const MAX_SIDE: usize = 1200;
 /// Points between lines of text, for each point of their size.
@@ -12,6 +15,30 @@ const TEXT_SHARE: f64 = 0.38;
 pub struct Mark {
     drawing: Option<Drawing>,
     lines: Vec<String>,
+}
+
+/// Where the parts of a mark go, from the top left corner of its box and with
+/// `y` growing downwards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Places {
+    pub drawing: Option<DrawingPlace>,
+    pub text: Option<TextPlace>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawingPlace {
+    pub left: f64,
+    pub top: f64,
+    /// Points for each unit of the drawing.
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextPlace {
+    pub top: f64,
+    pub size: f64,
+    /// From each line to the next.
+    pub leading: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,46 +92,65 @@ impl Mark {
         aspect.clamp(0.2, 8.0)
     }
 
-    /// The content that draws it in a box of `width` × `height` points. It
-    /// uses the font `/F` and the picture `/P`.
-    pub(crate) fn content(&self, width: f64, height: f64) -> Vec<u8> {
+    /// Where its parts go in a box of `width` × `height` points.
+    pub fn places(&self, width: f64, height: f64) -> Places {
         let text_height = match (&self.drawing, self.lines.is_empty()) {
             (_, true) => 0.0,
             (Some(_), false) => height * TEXT_SHARE,
             (None, false) => height,
         };
-        let mut content = Vec::new();
-        if let Some(drawing) = &self.drawing {
+        let room = height - text_height;
+        let drawing = self.drawing.as_ref().map(|drawing| {
             let (own_width, own_height) = drawing.size();
-            let room = height - text_height;
             let scale = (width / own_width).min(room / own_height);
-            let left = (width - own_width * scale) / 2.0;
-            let top = height - (room - own_height * scale) / 2.0;
-            // From now on `y` grows downwards, as in the drawing.
-            content.extend(format!("q {scale} 0 0 {} {left} {top} cm\n", -scale).bytes());
-            drawing.write(&mut content);
-            content.extend(b"Q\n");
-        }
-        if text_height > 0.0 {
-            self.write_text(&mut content, width, text_height);
-        }
-        content
-    }
-
-    fn write_text(&self, content: &mut Vec<u8>, width: f64, height: f64) {
+            DrawingPlace {
+                left: (width - own_width * scale) / 2.0,
+                top: (room - own_height * scale) / 2.0,
+                scale,
+            }
+        });
         let widest = self.lines.iter().map(|line| text_width(line));
         let widest = widest.fold(1.0, f64::max);
         let count = self.lines.len() as f64;
-        let size = (height / (count * LEADING)).min(width / widest);
-        let top = (height + count * LEADING * size) / 2.0;
-        content.extend(format!("BT 0 g /F {size} Tf {} TL\n", size * LEADING).bytes());
-        content.extend(format!("0 {} Td\n", top - size).bytes());
-        for line in &self.lines {
-            let bytes: Vec<u8> = line.chars().map(latin).collect();
-            crate::write::write_string(content, &bytes);
-            content.extend(b" Tj T*\n");
+        let text = (!self.lines.is_empty()).then(|| {
+            let size = (text_height / (count * LEADING)).min(width / widest);
+            TextPlace {
+                top: room + (text_height - count * LEADING * size) / 2.0,
+                size,
+                leading: LEADING * size,
+            }
+        });
+        Places { drawing, text }
+    }
+
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    /// The content that draws it in a box of `width` × `height` points. It
+    /// uses the font `/F` and the picture `/P`.
+    pub(crate) fn content(&self, width: f64, height: f64) -> Vec<u8> {
+        let places = self.places(width, height);
+        let mut content = Vec::new();
+        if let (Some(drawing), Some(place)) = (&self.drawing, places.drawing) {
+            let DrawingPlace { left, top, scale } = place;
+            // From now on `y` grows downwards, as in the drawing.
+            let bottom = height - top;
+            content.extend(format!("q {scale} 0 0 {} {left} {bottom} cm\n", -scale).bytes());
+            drawing.write(&mut content);
+            content.extend(b"Q\n");
         }
-        content.extend(b"ET\n");
+        if let Some(TextPlace { top, size, leading }) = places.text {
+            content.extend(format!("BT 0 g /F {size} Tf {leading} TL\n").bytes());
+            content.extend(format!("0 {} Td\n", height - top - size).bytes());
+            for line in &self.lines {
+                let bytes: Vec<u8> = line.chars().map(latin).collect();
+                crate::write::write_string(&mut content, &bytes);
+                content.extend(b" Tj T*\n");
+            }
+            content.extend(b"ET\n");
+        }
+        content
     }
 }
 
@@ -164,7 +210,8 @@ impl Strokes {
 
     fn write(&self, content: &mut Vec<u8>) {
         // The blue of a pen, dark enough to be printed in black.
-        content.extend(format!("0.05 0.1 0.4 RG 1 J 1 j {} w\n", self.pen).bytes());
+        let [red, green, blue] = INK.map(|part| f64::from(part) / 255.0);
+        content.extend(format!("{red} {green} {blue} RG 1 J 1 j {} w\n", self.pen).bytes());
         for line in &self.lines {
             let (x, y) = line[0];
             content.extend(format!("{x:.2} {y:.2} m\n").bytes());
