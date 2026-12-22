@@ -34,6 +34,21 @@ def fax(image):
     return file.getvalue()[start : start + length]
 
 
+def numbers():
+    """The numbers 3 and 12 in JPEG 2000 with 4 bits, as palettes use them.
+
+    Pillow only writes 8 bits. The header is changed afterwards, and since a
+    sample is stored as its distance to the middle of the range, the numbers
+    are written 120 higher.
+    """
+    file = io.BytesIO()
+    halves("L", 123, 132).save(file, "JPEG2000", irreversible=False, no_jp2=True)
+    data = bytearray(file.getvalue())
+    assert data[42:45] == b"\x07\x01\x01", "the bits are not where expected"
+    data[42] = 3
+    return bytes(data)
+
+
 def segment(number, kind, data):
     """A JBIG2 segment of page 1."""
     return struct.pack(">IBBBI", number, kind, 0, 1, len(data)) + data
@@ -51,6 +66,7 @@ save("rgb.jpg", halves("RGB", (200, 50, 30), (30, 60, 200)), quality=95, subsamp
 save("cmyk.jpg", halves("CMYK", (200, 50, 30, 0), (30, 60, 200, 100)), quality=95)
 save("rgb.jp2", halves("RGB", (200, 50, 30), (30, 60, 200)), irreversible=False)
 save("rgba.jp2", halves("RGBA", (200, 50, 30, 255), (30, 60, 200, 51)), irreversible=False)
+(OUT / "numbers.jp2").write_bytes(numbers())
 black_left = halves("1", 0, 255)
 (OUT / "halves.fax").write_bytes(fax(black_left))
 (OUT / "halves.jb2").write_bytes(jbig2(fax(black_left)))

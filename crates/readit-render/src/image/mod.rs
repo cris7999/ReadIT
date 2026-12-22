@@ -36,7 +36,7 @@ impl Image {
         resources: &Resources,
         limit: usize,
     ) -> Option<Self> {
-        if entry(doc, &stream.dict, "ImageMask") == Object::Boolean(true) {
+        if is_stencil(doc, stream) {
             let stencil = read_stencil(doc, stream, limit)?;
             return Some(Image::Stencil(Arc::new(stencil)));
         }
@@ -105,17 +105,22 @@ impl Source {
         limit: usize,
     ) -> Option<Raster<1>> {
         let mask = |key| doc.stream(dict.get(key)?).ok()?;
+        let soft = |mask| match Source::read(doc, &mask, resources, limit)?.into_colors()? {
+            Colors::Gray(alpha) => Some(alpha),
+            Colors::Rgb(_) => None,
+        };
         if let Some(mask) = mask("SMask") {
-            return match Source::read(doc, &mask, resources, limit)?.into_colors()? {
-                Colors::Gray(alpha) => Some(alpha),
-                Colors::Rgb(_) => None,
-            };
+            return soft(mask);
         }
         if number(&entry(doc, dict, "SMaskInData")).is_some_and(|kind| kind > 0.0) {
             return self.decoded.alpha.clone();
         }
         if let Some(mask) = mask("Mask") {
-            return read_stencil(doc, &mask, limit);
+            return if is_stencil(doc, &mask) {
+                read_stencil(doc, &mask, limit)
+            } else {
+                soft(mask)
+            };
         }
         let hidden = number_array(doc, &entry(doc, dict, "Mask"))?;
         self.color_key(&hidden)
@@ -140,6 +145,10 @@ impl Source {
     fn into_colors(self) -> Option<Colors> {
         self.decoded.samples.into_colors(&self.space, &self.decode)
     }
+}
+
+fn is_stencil(doc: &Document, image: &Stream) -> bool {
+    entry(doc, &image.dict, "ImageMask") == Object::Boolean(true)
 }
 
 /// A mask of one bit: 255 where it lets paint through.
@@ -175,8 +184,7 @@ fn read_samples(
         let is_palette = matches!(space, Some(ColorSpace::Indexed(_)));
         return decode(doc, codec, &image.data, size, is_palette, limit);
     }
-    let is_mask = entry(doc, &stream.dict, "ImageMask") == Object::Boolean(true);
-    let bits = if is_mask {
+    let bits = if is_stencil(doc, stream) {
         1
     } else {
         integer("BitsPerComponent").unwrap_or(8) as u32
@@ -267,6 +275,12 @@ mod tests {
         // The mask hides where its samples are 1.
         let hard = image("/ImageMask true /Width 1 /Height 2", "00 80");
         assert_eq!(alpha("/Mask 3 0 R", &hard), Some(gray(1, &[255, 0])));
+        // Without saying that it is a stencil, 1 is opaque.
+        let gray_mask = image(
+            "/Width 1 /Height 2 /BitsPerComponent 1 /ColorSpace /G",
+            "00 80",
+        );
+        assert_eq!(alpha("/Mask 3 0 R", &gray_mask), Some(gray(1, &[0, 255])));
         assert_eq!(alpha("/Mask [16 20]", ""), Some(gray(2, &[0, 255])));
         assert_eq!(alpha("/Mask [16]", ""), None);
         // The soft one goes first.

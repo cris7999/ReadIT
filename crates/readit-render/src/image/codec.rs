@@ -116,6 +116,19 @@ impl Decoder for Jpeg2000 {
         (length <= limit).then_some(())?;
         let mut context = hayro_jpeg2000::DecoderContext::default();
         let decoded = image.decode(&mut context).ok()?;
+        if self.is_palette {
+            let [numbers, ..] = decoded.components() else {
+                return None;
+            };
+            let samples = Samples {
+                width,
+                height,
+                components: 1,
+                bits: u32::from(numbers.bit_depth()).min(8),
+                values: numbers.samples().iter().map(|n| *n as u8).collect(),
+            };
+            return (samples.values.len() == width * height).then(|| samples.into());
+        }
         let channels = decoded.components().len();
         let values = decoded.data_u8().ok()?;
         (values.len() == width * height * channels && channels > 0).then_some(())?;
@@ -345,6 +358,22 @@ mod tests {
         assert_near(&image.samples, &[200, 50, 30], &[30, 60, 200]);
         let alpha = image.alpha.expect("should have opacity");
         assert_eq!((alpha.bytes()[0], alpha.bytes()[15]), (255, 51));
+    }
+
+    #[test]
+    fn jpeg_2000_palettes_keep_their_numbers() {
+        let doc = Document::from_bytes(pdf(&["<< /Type /Catalog >>"])).expect("should open");
+        let codec = ImageCodec {
+            format: ImageFormat::Jpeg2000,
+            parms: Dictionary::new(),
+        };
+        let data = include_bytes!("../../assets/test/numbers.jp2");
+        let numbers = decode(&doc, &codec, data, (16, 16), true, LIMIT).expect("should decode");
+        assert_eq!(numbers.samples.bits, 4);
+        assert_eq!(ends(&numbers.samples), (vec![3], vec![12]));
+        // As colors, they take the whole range.
+        let grays = decode(&doc, &codec, data, (16, 16), false, LIMIT).expect("should decode");
+        assert_eq!(ends(&grays.samples), (vec![51], vec![204]));
     }
 
     #[test]

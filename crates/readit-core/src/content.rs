@@ -1,5 +1,7 @@
 //! Content streams: the operators that draw a page (ISO 32000-2 §7.8.2).
 
+use std::collections::HashSet;
+
 use crate::lexer::is_whitespace;
 use crate::object::{Dictionary, Name, Object, PdfString};
 use crate::parser::{Item, Parser};
@@ -72,11 +74,19 @@ impl<'a> Content<'a> {
     /// Reads `/Key value ... ID data EI`, to the end without an `EI`.
     fn read_inline_image(&mut self, operands: &mut Vec<Object>) {
         let mut dict = Dictionary::new();
+        let mut short = HashSet::new();
         while let Some(word) = self.next_keyword(operands) {
             let mut entries = operands.drain(..);
             while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
-                if let Object::Name(key) = key {
-                    dict.insert(whole_name(key), value);
+                let Object::Name(key) = key else {
+                    continue;
+                };
+                // If both names are there, the short one counts.
+                if let Some(whole) = whole_name(&key) {
+                    short.insert(whole);
+                    dict.insert(whole.into(), value);
+                } else if !short.iter().any(|whole| whole.as_bytes() == key.as_bytes()) {
+                    dict.insert(key, value);
                 }
             }
             if word == b"ID" {
@@ -98,11 +108,11 @@ impl<'a> Content<'a> {
     }
 }
 
-fn whole_name(key: Name) -> Name {
-    let known = SHORT_KEYS
-        .iter()
-        .find(|(short, _)| *short == key.as_bytes());
-    known.map_or(key, |(_, whole)| Name::from(*whole))
+/// The whole name of a short one.
+fn whole_name(key: &Name) -> Option<&'static str> {
+    let mut known = SHORT_KEYS.iter();
+    let (_, whole) = known.find(|(short, _)| *short == key.as_bytes())?;
+    Some(whole)
 }
 
 /// Where the `EI` that ends the data of an image is.
@@ -205,6 +215,13 @@ mod tests {
         assert_eq!(dict.get("Height"), Some(&Object::Integer(3)));
         assert_eq!(dict.get("ImageMask"), Some(&Object::Boolean(true)));
         assert!(dict.get("Filter").is_some());
+        // The short name counts if there are both.
+        let operands = &read(b"BI /W 2 /Width 3 /Height 4 /H 5 ID EI")[0].1;
+        let Object::Dictionary(dict) = &operands[0] else {
+            panic!("should be a dictionary: {operands:?}");
+        };
+        assert_eq!(dict.get("Width"), Some(&Object::Integer(2)));
+        assert_eq!(dict.get("Height"), Some(&Object::Integer(5)));
         assert_eq!(data, &string(b"ab"));
     }
 

@@ -19,12 +19,12 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Pure Rust, no unsafe: inflates FlateDecode streams.
 miniz_oxide = "0.9.1"
-# Decode the formats of images; all forbid unsafe code but zune-jpeg, which
-# uses it for the instructions that make it fast.
+# Decode the formats of images; all forbid unsafe code. zune-jpeg does so
+# without its default features, which only save 4 ms in a scanned page.
 hayro-ccitt = "0.6.0"
 hayro-jbig2 = "0.5.0"
 hayro-jpeg2000 = "0.6.0"
-zune-jpeg = "0.5.17"
+zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
 # Decodes LZWDecode streams; forbids unsafe code.
 weezl = "0.2.1"
 # Writes PNG files; forbids unsafe code.

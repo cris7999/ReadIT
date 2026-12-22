@@ -17,6 +17,10 @@ const STRAIGHT: f64 = 0.01;
 /// lose their shape if they grew to whole pixels.
 const LETTER: f64 = 50.0;
 
+/// Pictures enlarged more than this many times are not smoothed, unless it is
+/// only in one direction, as many gradients are.
+const MAX_SMOOTH: f64 = 4.0;
+
 /// What is painted.
 pub(super) enum Source<'a> {
     Picture(&'a Arc<Picture>),
@@ -151,9 +155,19 @@ impl Place {
             size,
             pixels: Affine::new([a / width, b / width, c / height, d / height, e, f]),
             outline,
-            quality: ImageQuality::Medium,
+            quality: if is_enlarged(a.hypot(b), width) && is_enlarged(c.hypot(d), height) {
+                ImageQuality::Low
+            } else {
+                ImageQuality::Medium
+            },
         })
     }
+}
+
+/// Whether each pixel of a picture is so large that it must keep its edges:
+/// it is a drawing made of squares, and not a photo.
+fn is_enlarged(length: f64, pixels: f64) -> bool {
+    length > pixels * MAX_SMOOTH
 }
 
 /// `matrix` grown to whole pixels if its sides are straight, so that pictures

@@ -150,13 +150,13 @@ fn read_section(bytes: &[u8], offset: usize) -> Result<Section> {
 
 /// The rows of a classic table, from just after its `xref` keyword.
 fn read_table(bytes: &[u8], mut lexer: Lexer<'_>) -> Result<Section> {
-    let entries = table_rows(&mut lexer)?;
+    let entries = table_rows(bytes, &mut lexer)?;
     let trailer = trailer_dictionary(bytes, lexer.pos())?;
     Ok(Section { entries, trailer })
 }
 
 /// The subsections of a classic table, up to its `trailer` keyword.
-fn table_rows(lexer: &mut Lexer<'_>) -> Result<Vec<(u32, XrefEntry)>> {
+fn table_rows(bytes: &[u8], lexer: &mut Lexer<'_>) -> Result<Vec<(u32, XrefEntry)>> {
     let mut entries = Vec::new();
     loop {
         let start = lexer.pos();
@@ -164,6 +164,9 @@ fn table_rows(lexer: &mut Lexer<'_>) -> Result<Vec<(u32, XrefEntry)>> {
             Ok(Some(Token::Keyword(b"trailer"))) => return Ok(entries),
             Ok(Some(Token::Integer(first))) => {
                 let count = expect_integer(lexer)?;
+                // Some programs count from 1 by mistake.
+                let is_shifted = first == 1 && is_object_0(bytes, lexer.pos());
+                let first = if is_shifted { 0 } else { first };
                 read_subsection(lexer, first, count, &mut entries)?;
             }
             _ => return Err(Error::new(start, ErrorKind::InvalidXref)),
@@ -325,6 +328,18 @@ fn read_subsection(
 }
 
 /// One row of a classic table: `offset generation n` or `... f`.
+/// Whether the row at `pos` is `0 65535 f`, the one of object 0.
+fn is_object_0(bytes: &[u8], pos: usize) -> bool {
+    let mut lexer = Lexer::new(bytes, pos);
+    let mut next = || lexer.next_token().ok().flatten();
+    [next(), next(), next()]
+        == [
+            Some(Token::Integer(0)),
+            Some(Token::Integer(65535)),
+            Some(Token::Keyword(b"f")),
+        ]
+}
+
 fn table_row(lexer: &mut Lexer<'_>) -> Result<XrefEntry> {
     let start = lexer.pos();
     let invalid = || Error::new(start, ErrorKind::InvalidXref);
@@ -389,6 +404,18 @@ mod tests {
             xref.trailer().get("Root"),
             Some(&Object::Reference(ObjectId::new(1, 0)))
         );
+    }
+
+    #[test]
+    fn a_table_that_counts_from_1_by_mistake_is_understood() {
+        let rows = "0000000000 65535 f \n0000000009 00000 n \n";
+        let load = |section: String| load_xref(&only_section(&section)).expect("should load");
+        let xref = load(format!("xref\n1 2\n{rows}trailer\n<< >>"));
+        assert_eq!(xref.get(1), in_use(9));
+        assert_eq!(xref.get(2), None);
+        // Object 1 may really be free.
+        let xref = load("xref\n1 1\n0000000000 00001 f \ntrailer\n<< >>".into());
+        assert_eq!(xref.get(1), Some(XrefEntry::Free));
     }
 
     #[test]

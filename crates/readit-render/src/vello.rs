@@ -885,6 +885,25 @@ mod tests {
     }
 
     #[test]
+    fn very_enlarged_pictures_show_their_pixels() {
+        let halves = picture((2, 1), [RED, BLUE].concat(), None);
+        let image = render(
+            vec![show(halves, [20.0, 0.0, 0.0, 10.0, 0.0, 0.0], 1.0)],
+            1.0,
+        );
+        assert_eq!((pixel(&image, 9, 5), pixel(&image, 10, 5)), (RED, BLUE));
+        // Photos made a bit larger look smooth.
+        let columns = (0..10).flat_map(|x| if x < 5 { RED } else { BLUE });
+        let photo = picture((10, 1), columns.collect(), None);
+        let image = render(
+            vec![show(photo, [20.0, 0.0, 0.0, 10.0, 0.0, 0.0], 1.0)],
+            1.0,
+        );
+        let [red, _, blue] = pixel(&image, 9, 5);
+        assert!(red > blue && blue > 0, "{red} {blue}");
+    }
+
+    #[test]
     fn pictures_mix_with_what_is_below() {
         let see_through = picture((2, 1), [RED, BLUE].concat(), Some(vec![0, 51]));
         let whole = [20.0, 0.0, 0.0, 10.0, 0.0, 0.0];
