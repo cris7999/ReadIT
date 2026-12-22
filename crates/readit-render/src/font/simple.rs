@@ -114,7 +114,9 @@ fn truetype_glyph(
             .or_else(|| program.by_table(CharTable::MacRoman, code.into()))
             .or_else(|| program.by_table(CharTable::Unicode, code.into()))
     };
-    let is_latin = matches!(encoding.base, Some(Base::WinAnsi | Base::MacRoman));
+    // Names given one by one go often with codes made for the font.
+    let is_latin = matches!(encoding.base, Some(Base::WinAnsi | Base::MacRoman))
+        && !encoding.has_differences();
     if flags & NONSYMBOLIC != 0 {
         by_name().or_else(by_number).or_else(by_code)
     } else if is_latin {

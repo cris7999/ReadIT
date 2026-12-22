@@ -33,12 +33,12 @@ static CHARACTERS: LazyLock<HashMap<&'static str, char>> = LazyLock::new(|| {
     lines.filter_map(row).collect()
 });
 
-/// The Mac OS code of each name.
+/// The Mac OS code of each name; the first one if there are more, as with
+/// `space`.
 static MAC_CODES: LazyLock<HashMap<&'static str, u8>> = LazyLock::new(|| {
-    let codes = TABLES.iter();
-    codes
-        .filter_map(|(code, names)| Some((names[Base::MacRoman as usize]?, *code)))
-        .collect()
+    let name = |code: u8| TABLES.get(&code)?[Base::MacRoman as usize];
+    let codes = (0..=u8::MAX).rev();
+    codes.filter_map(|code| Some((name(code)?, code))).collect()
 });
 
 fn data_lines(text: &'static str) -> impl Iterator<Item = &'static str> {
@@ -124,6 +124,11 @@ impl Encoding {
         }
     }
 
+    /// Whether some codes have a name of their own.
+    pub(crate) fn has_differences(&self) -> bool {
+        !self.differences.is_empty()
+    }
+
     pub(crate) fn name(&self, code: u8) -> Option<&str> {
         let changed = self.differences.get(&code).map(String::as_str);
         changed.or_else(|| base_name(self.base?, code))
@@ -174,4 +179,16 @@ fn differences(doc: &Document, object: &Object) -> HashMap<u8, String> {
         }
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_two_codes_has_the_first_one() {
+        assert_eq!(mac_code("space"), Some(0x20));
+        assert_eq!(mac_code("Adieresis"), Some(0x80));
+        assert_eq!(mac_code("none"), None);
+    }
 }

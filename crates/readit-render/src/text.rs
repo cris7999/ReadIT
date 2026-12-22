@@ -491,6 +491,7 @@ mod tests {
     // as wide as the size and advances 0.6; B is a triangle and advances 0.7.
     const UNICODE: &[u8] = include_bytes!("../assets/test/unicode.ttf");
     const SYMBOL: &[u8] = include_bytes!("../assets/test/symbol.ttf");
+    const OWN_CODES: &[u8] = include_bytes!("../assets/test/own_codes.ttf");
     const BARE: &[u8] = include_bytes!("../assets/test/bare.ttf");
     const NAMES: &[u8] = include_bytes!("../assets/test/names.cff");
     const CID: &[u8] = include_bytes!("../assets/test/cid.cff");
@@ -715,6 +716,29 @@ mod tests {
         let font = "<< /Subtype /TrueType /FontDescriptor << /Flags 4 /FontFile2 6 0 R >> >>";
         let list = show(font, &[&file("", SYMBOL)], "BT /F 10 Tf (AB) Tj ET");
         assert_eq!(places(&list), ["B 0,200", "A 7,200"]);
+    }
+
+    #[test]
+    fn names_do_not_change_the_codes_of_a_symbolic_font() {
+        let shown = |encoding: &str| {
+            let font = format!(
+                "<< /Subtype /TrueType {encoding} \
+                 /FontDescriptor << /Flags 4 /FontFile2 6 0 R >> >>"
+            );
+            let list = show(&font, &[&file("", OWN_CODES)], "BT /F 10 Tf (AB) Tj ET");
+            places(&list)
+        };
+        // The code 65 is the letter B, whatever its number in other fonts.
+        let expected = ["B 0,200", "A 7,200"];
+        assert_eq!(shown(""), expected);
+        assert_eq!(
+            shown("/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /B /A] >>"),
+            expected
+        );
+        assert_eq!(
+            shown("/Encoding << /BaseEncoding /MacRomanEncoding /Differences [65 /B /space] >>"),
+            expected
+        );
     }
 
     #[test]

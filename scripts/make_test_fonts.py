@@ -10,15 +10,20 @@ def draw(pen,pts):
     pen.moveTo(pts[0]); [pen.lineTo(p) for p in pts[1:]]; pen.closePath(); return pen
 def tables(fb):
     fb.setupHorizontalMetrics({g:(adv[g],0) for g in shapes}); fb.setupHorizontalHeader(ascent=800,descent=-200); fb.setupPost(keepGlyphNames=True)
-def ttf(name,cmap,symbol=False):
+def ttf(name,cmap,symbol=False,mac=None):
     fb=FontBuilder(1000,isTTF=True); fb.setupGlyphOrder(list(shapes)); fb.setupCharacterMap(cmap)
     if symbol:
         t=fb.font["cmap"].tables[0]; t.platformID,t.platEncID=3,0; fb.font["cmap"].tables=[t]
+    if mac:
+        from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+        t=CmapSubtable.newSubtable(0); t.platformID,t.platEncID,t.language,t.cmap=1,0,0,mac; fb.font["cmap"].tables=[t]
     fb.setupGlyf({g:draw(TTGlyphPen(None),p).glyph() for g,p in shapes.items()}); tables(fb)
     if symbol: fb.setupPost(keepGlyphNames=False)
     fb.font["head"].created=fb.font["head"].modified=0; fb.font.recalcTimestamp=False
     fb.save(f"{out}/{name}.ttf")
 ttf("unicode",{0x41:"A",0x42:"B"}); ttf("symbol",{0xF041:"B",0xF042:"A"},True)
+# A font with its own codes, in the table for Mac OS.
+ttf("own_codes",{0x41:"A"},mac={0x41:"B",0x42:"A"})
 # A font without names or numbers, with A and B where Arial has them.
 order=[".notdef"]+[f"g{i}" for i in range(1,36)]+["A","B"]
 fb=FontBuilder(1000,isTTF=True); fb.setupGlyphOrder(order)
