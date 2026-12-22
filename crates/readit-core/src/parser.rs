@@ -113,20 +113,26 @@ impl<'a> Parser<'a> {
     /// The object `token` starts. `levels` is how many more arrays and
     /// dictionaries may open inside the ones already open.
     fn object_from(&mut self, start: usize, token: Token<'a>, levels: usize) -> Result<Object> {
-        let inner = || {
-            levels
-                .checked_sub(1)
-                .ok_or_else(|| Error::new(start, ErrorKind::TooDeeplyNested))
-        };
         match token {
             Token::Integer(n) => Ok(self.integer_or_reference(n)),
             Token::Real(r) => Ok(Object::Real(r)),
             Token::String(s) => Ok(Object::String(PdfString::new(s))),
             Token::Name(n) => Ok(Object::Name(n)),
-            Token::ArrayStart => self.array(inner()?),
-            Token::DictStart => self.dictionary(inner()?).map(Object::Dictionary),
+            Token::ArrayStart | Token::DictStart => self.container(start, token, levels),
             Token::Keyword(word) => keyword(start, word),
             Token::ArrayEnd | Token::DictEnd => Err(Error::new(start, ErrorKind::UnexpectedToken)),
+        }
+    }
+
+    /// The array or dictionary `token` opens, which spends one of `levels`.
+    fn container(&mut self, start: usize, token: Token<'a>, levels: usize) -> Result<Object> {
+        let levels = levels
+            .checked_sub(1)
+            .ok_or_else(|| Error::new(start, ErrorKind::TooDeeplyNested))?;
+        if token == Token::ArrayStart {
+            self.array(levels)
+        } else {
+            self.dictionary(levels).map(Object::Dictionary)
         }
     }
 

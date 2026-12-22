@@ -54,10 +54,23 @@ cobertura; con `--use-existing-coverage` reutiliza la de la última pasada.
 Cuenta como decisiones `if`, `for`, `while`, `loop`, cada brazo de `match`,
 cada `?` y cada `&&`/`||`; el código de `mod tests` no puntúa.
 
-**Estado al cerrar M1 (2026-12-21):** ninguna función llega a CRAP 10 (la
+**Estado al cerrar M1 (2026-12-22):** ninguna función llega a CRAP 10 (la
 peor, 9), dryer no encuentra duplicados de 0,8 o más y cargo-mutants no deja
 supervivientes en readit-core ni en readit-cli. El único es el `main` provisional
 de readit-app, que se sustituye en M3.
+
+## Corpus de PDF reales
+
+Los tests usan sobre todo PDF generados por nosotros, así que no detectan lo que
+hacen otros programas. Por eso, antes de cerrar un hito se compara `readit` con
+otro lector (pypdf) sobre los PDF de prueba públicos de
+[pdf.js](https://github.com/mozilla/pdf.js) (`test/pdfs`), muchos rotos a
+propósito. El corpus no se guarda en el repo.
+
+Resultado del 2026-12-22, sobre 1133 archivos: en 1075 coinciden las páginas,
+y también el tamaño y la rotación de la primera (sin contar los cifrados).
+Ningún cierre inesperado. pypdf abre 27 que `readit` todavía no lee: la mayoría
+tienen la `xref` u otra parte rota y hay que reconstruirlos; 4 están cifrados.
 
 > **Importante (WSL + app de Claude):** con la carpeta abierta como
 > `\\wsl.localhost\ubuntu\home\cris\ReadIT`, la app pierde el acceso (error
