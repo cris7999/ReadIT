@@ -137,3 +137,19 @@ impl fmt::Display for Skipped {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_of_missing_drawing_has_its_name() {
+        use Skipped::*;
+        let all = [
+            Text, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
+        ];
+        let names: BTreeSet<String> = all.iter().map(ToString::to_string).collect();
+        assert_eq!(names.len(), all.len());
+        assert!(names.contains("text") && names.contains("soft masks"));
+    }
+}

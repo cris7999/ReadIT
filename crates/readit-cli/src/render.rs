@@ -1,7 +1,8 @@
 //! `readit render`: one page as a PNG file.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use readit_core::document::Document;
 use readit_render::display_list;
@@ -26,10 +27,10 @@ impl Request {
     pub fn parse(args: &[OsString]) -> Option<Self> {
         let (pdf, page, image, dpi) = match args {
             [pdf, page, image] => (pdf, page, image, DEFAULT_DPI),
-            [pdf, page, image, dpi] => (pdf, page, image, dpi.to_str()?.parse().ok()?),
+            [pdf, page, image, dpi] => (pdf, page, image, number(dpi)?),
             _ => return None,
         };
-        let page = page.to_str()?.parse().ok()?;
+        let page = number(page)?;
         (page > 0 && dpi > 0.0 && dpi.is_finite()).then(|| Self {
             pdf: pdf.into(),
             page,
@@ -60,6 +61,10 @@ impl Request {
             .map_err(|error| format!("cannot write {}: {error}", self.image.display()))?;
         Ok(missing(&list).map(|missing| format!("page {number}: not drawn yet: {missing}")))
     }
+}
+
+fn number<T: FromStr>(argument: &OsStr) -> Option<T> {
+    argument.to_str()?.parse().ok()
 }
 
 fn missing(list: &DisplayList) -> Option<String> {

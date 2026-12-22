@@ -8,6 +8,7 @@ mod dict;
 pub mod display_list;
 pub mod geometry;
 mod interpreter;
+mod layers;
 pub mod rasterizer;
 mod resources;
 mod state;

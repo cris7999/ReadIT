@@ -1,7 +1,7 @@
 //! The resources a content stream names (ISO 32000-2 §7.8.3), and the
 //! external objects among them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use readit_core::document::Document;
@@ -11,6 +11,7 @@ use readit_core::page::Rect;
 use crate::color::ColorSpace;
 use crate::dict::{entry, number_array, sub_dictionary};
 use crate::geometry::Matrix;
+use crate::layers::Layers;
 
 /// Read once, before the content that uses them.
 #[derive(Debug)]
@@ -18,10 +19,12 @@ pub(crate) struct Resources {
     pub(crate) color_spaces: HashMap<Name, ColorSpace>,
     pub(crate) states: HashMap<Name, Dictionary>,
     pub(crate) xobjects: HashMap<Name, ObjectId>,
+    /// The names of the layers that are not drawn.
+    pub(crate) hidden_layers: HashSet<Name>,
 }
 
 impl Resources {
-    pub(crate) fn read(doc: &Document, resources: &Dictionary) -> Self {
+    pub(crate) fn read(doc: &Document, layers: &Layers, resources: &Dictionary) -> Self {
         let color_space = |object: &Object| Some(ColorSpace::read(doc, object));
         let state = |object: &Object| match doc.resolve(object) {
             Ok(Object::Dictionary(state)) => Some(state),
@@ -31,16 +34,18 @@ impl Resources {
             Object::Reference(id) => Some(*id),
             _ => None,
         };
+        let hidden = |object: &Object| (!layers.shows(doc, object)).then_some(());
         let category = |key| sub_dictionary(doc, resources, key);
         Self {
             color_spaces: named(&category("ColorSpace"), color_space),
             states: named(&category("ExtGState"), state),
             xobjects: named(&category("XObject"), xobject),
+            hidden_layers: named(&category("Properties"), hidden).into_keys().collect(),
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.color_spaces.len() + self.states.len() + self.xobjects.len()
+        self.color_spaces.len() + self.states.len() + self.xobjects.len() + self.hidden_layers.len()
     }
 
     /// The color space called `name`, by the page or by the format.
@@ -63,7 +68,7 @@ fn named<T>(category: &Dictionary, read: impl Fn(&Object) -> Option<T>) -> HashM
 pub(crate) enum XObject {
     Form(Rc<Form>),
     Image,
-    /// Missing, broken or of an unknown kind: draws nothing.
+    /// Missing, broken, hidden or of an unknown kind: draws nothing.
     Nothing,
 }
 
@@ -79,13 +84,17 @@ pub(crate) struct Form {
 }
 
 impl XObject {
-    pub(crate) fn read(doc: &Document, id: ObjectId) -> Self {
+    pub(crate) fn read(doc: &Document, layers: &Layers, id: ObjectId) -> Self {
         let Ok(Some(stream)) = doc.stream(&Object::Reference(id)) else {
             return XObject::Nothing;
         };
+        let layer = stream.dict.get("OC");
+        if layer.is_some_and(|layer| !layers.shows(doc, layer)) {
+            return XObject::Nothing;
+        }
         match entry(doc, &stream.dict, "Subtype") {
             Object::Name(name) if name.as_bytes() == b"Image" => XObject::Image,
-            Object::Name(name) if name.as_bytes() == b"Form" => Form::read(doc, &stream)
+            Object::Name(name) if name.as_bytes() == b"Form" => Form::read(doc, layers, &stream)
                 .map_or(XObject::Nothing, |form| XObject::Form(Rc::new(form))),
             _ => XObject::Nothing,
         }
@@ -93,7 +102,7 @@ impl XObject {
 }
 
 impl Form {
-    fn read(doc: &Document, stream: &Stream) -> Option<Self> {
+    fn read(doc: &Document, layers: &Layers, stream: &Stream) -> Option<Self> {
         let content = doc.decode_stream(stream).ok()?;
         let numbers = |key| number_array(doc, &entry(doc, &stream.dict, key));
         let matrix = numbers("Matrix").and_then(|values| values.try_into().ok());
@@ -102,7 +111,7 @@ impl Form {
             _ => None,
         });
         let resources = match entry(doc, &stream.dict, "Resources") {
-            Object::Dictionary(resources) => Some(Resources::read(doc, &resources)),
+            Object::Dictionary(resources) => Some(Resources::read(doc, layers, &resources)),
             _ => None,
         };
         Some(Self {

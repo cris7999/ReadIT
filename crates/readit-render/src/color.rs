@@ -76,29 +76,24 @@ impl ColorSpace {
     /// The opaque color with these `components`, each from 0 to 1.
     /// `None` if there are not enough of them, or for a pattern.
     pub(crate) fn color(self, components: &[f64]) -> Option<Color> {
-        let part = |i: usize| components.get(i).map(|value| value.clamp(0.0, 1.0) as f32);
-        let rgb = |red, green, blue| Color {
-            red,
-            green,
-            blue,
-            alpha: 1.0,
-        };
-        Some(match self {
-            ColorSpace::Gray => rgb(part(0)?, part(0)?, part(0)?),
-            ColorSpace::Rgb => rgb(part(0)?, part(1)?, part(2)?),
-            ColorSpace::Cmyk => {
-                let light = 1.0 - part(3)?;
-                let mix = |ink: f32| (1.0 - ink) * light;
-                rgb(mix(part(0)?), mix(part(1)?), mix(part(2)?))
+        let parts: Vec<f32> = components
+            .iter()
+            .map(|value| value.clamp(0.0, 1.0) as f32)
+            .collect();
+        match (self, &parts[..]) {
+            (ColorSpace::Gray, [gray, ..]) => Some(rgb(*gray, *gray, *gray)),
+            (ColorSpace::Rgb, [red, green, blue, ..]) => Some(rgb(*red, *green, *blue)),
+            (ColorSpace::Cmyk, [cyan, magenta, yellow, black, ..]) => {
+                let mix = |ink: &f32| (1.0 - ink) * (1.0 - black);
+                Some(rgb(mix(cyan), mix(magenta), mix(yellow)))
             }
-            ColorSpace::Ink => {
-                let most = components.iter().copied().fold(0.0, f64::max);
-                let gray = 1.0 - most.min(1.0) as f32;
-                rgb(gray, gray, gray)
+            (ColorSpace::Ink, inks) => {
+                let gray = 1.0 - inks.iter().copied().fold(0.0, f32::max);
+                Some(rgb(gray, gray, gray))
             }
-            ColorSpace::Unknown => BLACK,
-            ColorSpace::Pattern => return None,
-        })
+            (ColorSpace::Unknown, _) => Some(BLACK),
+            _ => None,
+        }
     }
 
     /// The color a space starts with; `None` for a pattern.
@@ -107,12 +102,16 @@ impl ColorSpace {
     }
 }
 
-const BLACK: Color = Color {
-    red: 0.0,
-    green: 0.0,
-    blue: 0.0,
-    alpha: 1.0,
-};
+const BLACK: Color = rgb(0.0, 0.0, 0.0);
+
+const fn rgb(red: f32, green: f32, blue: f32) -> Color {
+    Color {
+        red,
+        green,
+        blue,
+        alpha: 1.0,
+    }
+}
 
 #[cfg(test)]
 mod tests {

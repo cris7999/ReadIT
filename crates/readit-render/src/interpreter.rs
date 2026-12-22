@@ -14,6 +14,7 @@ use crate::color::ColorSpace;
 use crate::dict::{entry, number, number_array};
 use crate::display_list::{Color, DisplayList, FillRule, Item, Shape, Skipped};
 use crate::geometry::{Matrix, Path, Point};
+use crate::layers::Layers;
 use crate::resources::{Form, Resources, XObject};
 use crate::state::{Side, State};
 
@@ -29,13 +30,33 @@ const MAX_SAVED: usize = 100_000;
 /// Most forms inside forms, so that a hostile file cannot overflow the stack.
 const MAX_FORM_DEPTH: usize = 64;
 
+/// The operators that paint a path: whether they close it first, how they
+/// fill it and whether they stroke it.
+const PAINTING: [(&[u8], bool, Option<FillRule>, bool); 10] = [
+    (b"f", false, Some(FillRule::NonZero), false),
+    (b"F", false, Some(FillRule::NonZero), false),
+    (b"f*", false, Some(FillRule::EvenOdd), false),
+    (b"S", false, None, true),
+    (b"s", true, None, true),
+    (b"B", false, Some(FillRule::NonZero), true),
+    (b"B*", false, Some(FillRule::EvenOdd), true),
+    (b"b", true, Some(FillRule::NonZero), true),
+    (b"b*", true, Some(FillRule::EvenOdd), true),
+    (b"n", false, None, false),
+];
+
 /// What `page` draws. Operators that cannot be understood are ignored, as
 /// other readers do; a page over the limits is cut short.
 pub fn display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
+    display_list_within(doc, page, MAX_PARTS)
+}
+
+fn display_list_within(doc: &Document, page: &Page, max_parts: usize) -> Result<DisplayList> {
     let content = doc.page_content(page)?;
-    let resources = Resources::read(doc, &page.resources);
+    let layers = Layers::read(doc);
+    let resources = Resources::read(doc, &layers, &page.resources);
     let (width, height, matrix) = page_space(page);
-    let mut interpreter = Interpreter::new(doc, matrix);
+    let mut interpreter = Interpreter::new(doc, layers, matrix, max_parts);
     interpreter.run(&content, &resources);
     interpreter.close_clips(0);
     Ok(DisplayList {
@@ -62,6 +83,10 @@ fn page_space(page: &Page) -> (f64, f64, Matrix) {
 
 struct Interpreter<'a> {
     doc: &'a Document,
+    layers: Layers,
+    /// The marked parts of the content that are open, and whether each is in
+    /// a layer that is not drawn.
+    marks: Vec<bool>,
     items: Vec<Item>,
     skipped: BTreeSet<Skipped>,
     state: State,
@@ -81,9 +106,11 @@ struct Interpreter<'a> {
 }
 
 impl<'a> Interpreter<'a> {
-    fn new(doc: &'a Document, matrix: Matrix) -> Self {
+    fn new(doc: &'a Document, layers: Layers, matrix: Matrix, max_parts: usize) -> Self {
         Self {
             doc,
+            layers,
+            marks: Vec::new(),
             items: Vec::new(),
             skipped: BTreeSet::new(),
             state: State::new(matrix),
@@ -94,7 +121,7 @@ impl<'a> Interpreter<'a> {
             xobjects: HashMap::new(),
             open_forms: Vec::new(),
             work_left: MAX_WORK,
-            parts_left: MAX_PARTS,
+            parts_left: max_parts,
             stopped: false,
         }
     }
@@ -103,7 +130,8 @@ impl<'a> Interpreter<'a> {
     /// content changed without `q`.
     fn run(&mut self, content: &[u8], resources: &Resources) {
         let outer = std::mem::replace(&mut self.first_saved, self.saved.len());
-        self.spend_work(content.len());
+        let outer_marks = std::mem::take(&mut self.marks);
+        self.spend(content.len(), 0);
         let mut reader = Content::new(content);
         let mut operands = Vec::new();
         while !self.stopped
@@ -115,6 +143,7 @@ impl<'a> Interpreter<'a> {
             self.restore();
         }
         self.first_saved = outer;
+        self.marks = outer_marks;
         self.path = Path::default();
         self.pending_clip = None;
     }
@@ -123,6 +152,7 @@ impl<'a> Interpreter<'a> {
         // The groups are disjoint; the first that knows the operator runs it.
         let _known = self.path_operator(operator, operands)
             || self.painting_operator(operator)
+            || self.mark_operator(operator, operands, resources)
             || self.state_operator(operator, operands)
             || self.style_operator(operator, operands)
             || self.device_color_operator(operator, operands)
@@ -138,22 +168,20 @@ impl<'a> Interpreter<'a> {
         self.skipped.insert(Skipped::Rest);
     }
 
-    fn spend_work(&mut self, bytes: usize) {
-        match self.work_left.checked_sub(bytes) {
-            Some(left) => self.work_left = left,
-            None => self.stop(),
-        }
-    }
-
-    fn spend_parts(&mut self, parts: usize) {
-        match self.parts_left.checked_sub(parts) {
-            Some(left) => self.parts_left = left,
-            None => self.stop(),
+    /// Counts `work` and `parts` against the limits of the page.
+    fn spend(&mut self, work: usize, parts: usize) {
+        let work_left = self.work_left.checked_sub(work);
+        let parts_left = self.parts_left.checked_sub(parts);
+        if let (Some(work_left), Some(parts_left)) = (work_left, parts_left) {
+            self.work_left = work_left;
+            self.parts_left = parts_left;
+        } else {
+            self.stop();
         }
     }
 
     fn push(&mut self, item: Item) {
-        self.spend_parts(1);
+        self.spend(0, 1);
         self.items.push(item);
     }
 
@@ -196,22 +224,13 @@ impl<'a> Interpreter<'a> {
         }
         let before = self.path.segments().len();
         draw(&mut self.path, points);
-        self.spend_parts(self.path.segments().len() - before);
+        self.spend(0, self.path.segments().len() - before);
     }
 
     fn painting_operator(&mut self, operator: &[u8]) -> bool {
-        use FillRule::{EvenOdd, NonZero};
-        let (close, fill, stroke) = match operator {
-            b"f" | b"F" => (false, Some(NonZero), false),
-            b"f*" => (false, Some(EvenOdd), false),
-            b"S" => (false, None, true),
-            b"s" => (true, None, true),
-            b"B" => (false, Some(NonZero), true),
-            b"B*" => (false, Some(EvenOdd), true),
-            b"b" => (true, Some(NonZero), true),
-            b"b*" => (true, Some(EvenOdd), true),
-            b"n" => (false, None, false),
-            _ => return false,
+        let known = PAINTING.iter().find(|(name, ..)| *name == operator);
+        let Some(&(_, close, fill, stroke)) = known else {
+            return false;
         };
         if close {
             self.path.close();
@@ -226,7 +245,7 @@ impl<'a> Interpreter<'a> {
             path: Arc::new(std::mem::take(&mut self.path)),
             transform: self.state.matrix,
         };
-        if !shape.path.is_empty() {
+        if !shape.path.is_empty() && !self.is_hidden() {
             if let Some(rule) = fill {
                 self.fill(shape.clone(), rule);
             }
@@ -248,7 +267,7 @@ impl<'a> Interpreter<'a> {
     fn stroke(&mut self, shape: Shape) {
         if let Some(color) = self.visible_color(Side::Stroke) {
             let style = self.state.style.clone();
-            self.spend_parts(style.dashes.len());
+            self.spend(0, style.dashes.len());
             self.push(Item::Stroke {
                 shape,
                 style,
@@ -283,6 +302,37 @@ impl<'a> Interpreter<'a> {
         for _ in clips..self.state.clips {
             self.push(Item::Unclip);
         }
+    }
+
+    // Layers.
+
+    fn mark_operator(
+        &mut self,
+        operator: &[u8],
+        operands: &[Object],
+        resources: &Resources,
+    ) -> bool {
+        match operator {
+            b"BMC" => self.marks.push(self.is_hidden()),
+            b"BDC" => {
+                let hides = match operands {
+                    [.., Object::Name(kind), Object::Name(layer)] => {
+                        kind.as_bytes() == b"OC" && resources.hidden_layers.contains(layer)
+                    }
+                    _ => false,
+                };
+                self.marks.push(hides || self.is_hidden());
+            }
+            b"EMC" => {
+                self.marks.pop();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.marks.last() == Some(&true)
     }
 
     // State.
@@ -349,7 +399,7 @@ impl<'a> Interpreter<'a> {
             return;
         };
         if let (Some(dashes), Some(phase)) = (number_array(self.doc, dashes), number(phase)) {
-            self.spend_parts(dashes.len());
+            self.spend(0, dashes.len());
             self.state.set_dashes(dashes, phase);
         }
     }
@@ -451,7 +501,9 @@ impl<'a> Interpreter<'a> {
                 }
             }
             b"Do" => {
-                if let Some(id) = resources.xobjects.get(name) {
+                if let Some(id) = resources.xobjects.get(name)
+                    && !self.is_hidden()
+                {
                     self.draw_xobject(*id, resources);
                 }
             }
@@ -475,10 +527,10 @@ impl<'a> Interpreter<'a> {
         if let Some(known) = self.xobjects.get(&id) {
             return known.clone();
         }
-        let xobject = XObject::read(self.doc, id);
+        let xobject = XObject::read(self.doc, &self.layers, id);
         if let XObject::Form(form) = &xobject {
             let resources = form.resources.as_ref().map_or(0, Resources::len);
-            self.spend_work(resources * FORM_WORK);
+            self.spend(resources * FORM_WORK, 0);
         }
         self.xobjects.insert(id, xobject.clone());
         xobject
@@ -494,7 +546,7 @@ impl<'a> Interpreter<'a> {
             return;
         }
         self.open_forms.push(id);
-        self.spend_work(FORM_WORK);
+        self.spend(FORM_WORK, 0);
         let alpha = self.state.fill.alpha;
         let group = form.is_group && alpha < 1.0;
         if group {
@@ -522,7 +574,7 @@ impl<'a> Interpreter<'a> {
         let mut path = Path::default();
         let corner = Point::new(bbox.left(), bbox.bottom());
         path.rectangle(corner, bbox.width(), bbox.height());
-        self.spend_parts(path.segments().len());
+        self.spend(0, path.segments().len());
         let shape = Shape {
             path: Arc::new(path),
             transform: self.state.matrix,
@@ -537,7 +589,9 @@ impl<'a> Interpreter<'a> {
             b"sh" => Skipped::Shadings,
             _ => return false,
         };
-        self.skipped.insert(skipped);
+        if !self.is_hidden() {
+            self.skipped.insert(skipped);
+        }
         true
     }
 }
@@ -567,5 +621,588 @@ fn is_normal_blend(mode: &Object) -> bool {
 }
 
 #[cfg(test)]
-#[path = "interpreter_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::display_list::{
+        Color, FillRule, Item, LineCap, LineJoin, Shape, Skipped, StrokeStyle,
+    };
+    use crate::geometry::Segment;
+    use readit_core::test_pdf::pdf;
+
+    /// The drawing of a 100 × 200 page. `others` are objects 5, 6...
+    fn draw_page(page: &str, content: &str, others: &[&str]) -> DisplayList {
+        draw_file("<< /Type /Catalog /Pages 2 0 R >>", page, content, others)
+    }
+
+    fn draw_file(catalog: &str, page: &str, content: &str, others: &[&str]) -> DisplayList {
+        draw_within(MAX_PARTS, catalog, page, content, others)
+    }
+
+    fn draw_within(
+        max_parts: usize,
+        catalog: &str,
+        page: &str,
+        content: &str,
+        others: &[&str],
+    ) -> DisplayList {
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 4 0 R {page} >>"
+        );
+        let content = stream("", content);
+        let mut objects = vec![
+            catalog,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &page,
+            &content,
+        ];
+        objects.extend(others);
+        let doc = Document::from_bytes(pdf(&objects)).expect("should open");
+        let pages = doc.pages().expect("should have a page");
+        display_list_within(&doc, &pages[0], max_parts).expect("should be drawn")
+    }
+
+    fn stream(entries: &str, data: &str) -> String {
+        let length = data.len();
+        format!("<< {entries} /Length {length} >>\nstream\n{data}\nendstream")
+    }
+
+    fn draw(content: &str) -> DisplayList {
+        draw_page("", content, &[])
+    }
+
+    /// The items, with their points on the page, as short texts.
+    fn sketch(list: &DisplayList) -> Vec<String> {
+        list.items.iter().map(sketch_item).collect()
+    }
+
+    fn sketch_item(item: &Item) -> String {
+        match item {
+            Item::Fill { shape, rule, color } => {
+                format!("fill{} {} {}", mark(*rule), paint(color), points(shape))
+            }
+            Item::Stroke { shape, color, .. } => {
+                format!("stroke {} {}", paint(color), points(shape))
+            }
+            Item::Clip { shape, rule } => format!("clip{} {}", mark(*rule), points(shape)),
+            Item::Unclip => "unclip".into(),
+            Item::Group { alpha } => format!("group {alpha}"),
+            Item::EndGroup => "end".into(),
+        }
+    }
+
+    fn mark(rule: FillRule) -> &'static str {
+        match rule {
+            FillRule::NonZero => "",
+            FillRule::EvenOdd => "*",
+        }
+    }
+
+    fn paint(color: &Color) -> String {
+        let Color {
+            red,
+            green,
+            blue,
+            alpha,
+        } = color;
+        format!("{red},{green},{blue},{alpha}")
+    }
+
+    fn points(shape: &Shape) -> String {
+        let at = |point| {
+            let point = shape.transform.apply(point);
+            format!("{},{}", point.x, point.y)
+        };
+        let segments = shape.path.segments().iter().map(|segment| match segment {
+            Segment::Move(p) => format!("M{}", at(*p)),
+            Segment::Line(p) => format!("L{}", at(*p)),
+            Segment::Curve(a, b, c) => format!("C{} {} {}", at(*a), at(*b), at(*c)),
+            Segment::Close => "Z".into(),
+        });
+        segments.collect::<Vec<_>>().join(" ")
+    }
+
+    const BLACK: &str = "0,0,0,1";
+
+    #[test]
+    fn paths_are_placed_from_the_top_left_corner() {
+        let list = draw("10 20 m 30 20 l 1 2 3 4 5 6 c 7 8 9 10 v 11 12 13 14 y h f");
+        assert_eq!((list.width, list.height), (100.0, 200.0));
+        assert_eq!(
+            sketch(&list),
+            [format!(
+                "fill {BLACK} M10,180 L30,180 C1,198 3,196 5,194 C5,194 7,192 9,190 \
+             C11,188 13,186 13,186 Z"
+            )]
+        );
+        assert!(list.skipped.is_empty());
+    }
+
+    #[test]
+    fn the_page_is_cropped_and_turned() {
+        let corner = |rotate: i32| {
+            let page = format!("/CropBox [10 20 90 180] /Rotate {rotate}");
+            let list = draw_page(&page, "10 20 m 11 22 l S", &[]);
+            ((list.width, list.height), sketch(&list)[0].clone())
+        };
+        let line = |points: &str| format!("stroke {BLACK} {points}");
+        assert_eq!(corner(0), ((80.0, 160.0), line("M0,160 L1,158")));
+        assert_eq!(corner(90), ((160.0, 80.0), line("M0,0 L2,1")));
+        assert_eq!(corner(180), ((80.0, 160.0), line("M80,0 L79,2")));
+        assert_eq!(corner(270), ((160.0, 80.0), line("M160,80 L158,79")));
+    }
+
+    #[test]
+    fn each_painting_operator_fills_strokes_and_closes_as_it_should() {
+        let open = "M1,199 L2,198";
+        let closed = "M1,199 L2,198 Z";
+        let cases = [
+            ("f", vec![format!("fill {BLACK} {open}")]),
+            ("F", vec![format!("fill {BLACK} {open}")]),
+            ("f*", vec![format!("fill* {BLACK} {open}")]),
+            ("S", vec![format!("stroke {BLACK} {open}")]),
+            ("s", vec![format!("stroke {BLACK} {closed}")]),
+            (
+                "B",
+                vec![
+                    format!("fill {BLACK} {open}"),
+                    format!("stroke {BLACK} {open}"),
+                ],
+            ),
+            (
+                "B*",
+                vec![
+                    format!("fill* {BLACK} {open}"),
+                    format!("stroke {BLACK} {open}"),
+                ],
+            ),
+            (
+                "b",
+                vec![
+                    format!("fill {BLACK} {closed}"),
+                    format!("stroke {BLACK} {closed}"),
+                ],
+            ),
+            (
+                "b*",
+                vec![
+                    format!("fill* {BLACK} {closed}"),
+                    format!("stroke {BLACK} {closed}"),
+                ],
+            ),
+            ("n", vec![]),
+        ];
+        for (operator, expected) in cases {
+            // The second operator has no path left to paint.
+            let list = draw(&format!("1 1 m 2 2 l {operator} {operator}"));
+            assert_eq!(sketch(&list), expected, "{operator}");
+        }
+    }
+
+    #[test]
+    fn matrices_add_up_and_come_back_with_the_state() {
+        let list = draw("q 2 0 0 2 10 10 cm 1 0 0 1 5 0 cm 0 0 m 1 1 l S Q Q 0 0 m 1 1 l S");
+        assert_eq!(
+            sketch(&list),
+            [
+                format!("stroke {BLACK} M20,190 L22,188"),
+                format!("stroke {BLACK} M0,200 L1,199"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_clip_works_after_its_path_is_painted_and_until_its_state_ends() {
+        let list = draw("q 0 0 1 1 re W f q 0 0 2 1 re W* n Q 5 5 m S Q 0 0 m W");
+        let rect = |right| format!("M0,200 L{right},200 L{right},199 L0,199 Z");
+        assert_eq!(
+            sketch(&list),
+            [
+                format!("fill {BLACK} {}", rect(1)),
+                format!("clip {}", rect(1)),
+                format!("clip* {}", rect(2)),
+                "unclip".into(),
+                format!("stroke {BLACK} M5,195"),
+                "unclip".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn clips_left_open_are_closed_at_the_end() {
+        let list = draw("0 0 1 1 re W n q 0 0 1 1 re W n W n");
+        let [first, second, third, rest @ ..] = &sketch(&list)[..] else {
+            panic!("three clips");
+        };
+        assert!(first.starts_with("clip M") && second.starts_with("clip M"));
+        assert_eq!(third, "clip ", "a clip without a path hides everything");
+        assert_eq!(rest, ["unclip", "unclip", "unclip"]);
+    }
+
+    fn colors(resources: &str, content: &str, others: &[&str]) -> (Vec<String>, Vec<Skipped>) {
+        let page = format!("/Resources << {resources} >>");
+        let list = draw_page(&page, &format!("{content} 0 0 m 1 1 l B"), others);
+        let color = |item: &Item| match item {
+            Item::Fill { color, .. } | Item::Stroke { color, .. } => paint(color),
+            other => panic!("not painted: {other:?}"),
+        };
+        (
+            list.items.iter().map(color).collect(),
+            list.skipped.into_iter().collect(),
+        )
+    }
+
+    #[test]
+    fn fill_and_stroke_have_their_own_color() {
+        let cases = [
+            ("0.5 g", ["0.5,0.5,0.5,1", BLACK]),
+            ("0.5 G", [BLACK, "0.5,0.5,0.5,1"]),
+            ("1 0 0.5 rg", ["1,0,0.5,1", BLACK]),
+            ("1 0 0.5 RG", [BLACK, "1,0,0.5,1"]),
+            ("0 1 0 0 k", ["1,0,1,1", BLACK]),
+            ("0 1 0 0 K", [BLACK, "1,0,1,1"]),
+            ("/DeviceRGB cs 1 0 1 sc", ["1,0,1,1", BLACK]),
+            ("/DeviceRGB CS 1 0 1 SC", [BLACK, "1,0,1,1"]),
+            ("/Named cs 0 1 1 scn", ["0,1,1,1", BLACK]),
+            ("/Named CS 0 1 1 SCN", [BLACK, "0,1,1,1"]),
+            ("1 g /DeviceCMYK cs", [BLACK, BLACK]),
+            ("q 1 g Q", [BLACK, BLACK]),
+            ("1 0 rg /Text g", [BLACK, BLACK]),
+            ("1 g cs", ["1,1,1,1", BLACK]),
+        ];
+        for (content, expected) in cases {
+            let resources = "/ColorSpace << /Named [/CalRGB << >>] >>";
+            let (colors, skipped) = colors(resources, content, &[]);
+            assert_eq!(colors, expected, "{content}");
+            assert_eq!(skipped, [], "{content}");
+        }
+    }
+
+    #[test]
+    fn colors_that_are_not_exact_are_reported() {
+        let resources = "/ColorSpace << /Gold [/Separation /Gold /DeviceCMYK 9 0 R] >>";
+        let (colors_drawn, skipped) = colors(resources, "/Gold cs 0.25 scn", &[]);
+        assert_eq!(colors_drawn, ["0.75,0.75,0.75,1", BLACK]);
+        assert_eq!(skipped, [Skipped::Colors]);
+        let (colors_drawn, _) = colors(resources, "1 g /Gold cs", &[]);
+        assert_eq!(colors_drawn, [BLACK, BLACK], "full ink at first");
+    }
+
+    #[test]
+    fn patterns_are_not_painted_but_reported() {
+        for content in [
+            "/Pattern cs /P1 scn",
+            "/Pattern cs",
+            "/DeviceRGB cs /P1 scn",
+        ] {
+            let (colors, skipped) = colors("", content, &[]);
+            assert_eq!(colors, [BLACK], "only the stroke: {content}");
+            assert_eq!(skipped, [Skipped::Patterns]);
+        }
+    }
+
+    fn stroke_style(resources: &str, content: &str) -> StrokeStyle {
+        let page = format!("/Resources << {resources} >>");
+        let list = draw_page(&page, &format!("{content} 0 0 m 1 1 l S"), &["[3 4]"]);
+        let [Item::Stroke { style, .. }] = &list.items[..] else {
+            panic!("one stroke");
+        };
+        StrokeStyle::clone(style)
+    }
+
+    #[test]
+    fn line_styles_are_read_from_operators() {
+        let default = StrokeStyle::default();
+        assert_eq!(stroke_style("", ""), default);
+        let style = stroke_style("", "3 w 1 J 2 j 4 M [2 1] 5 d");
+        let expected = StrokeStyle {
+            width: 3.0,
+            cap: LineCap::Round,
+            join: LineJoin::Bevel,
+            miter_limit: 4.0,
+            dashes: vec![2.0, 1.0],
+            dash_phase: 5.0,
+        };
+        assert_eq!(style, expected);
+        let style = stroke_style("", "-3 w 2 J 1 j [2 1] 5 d [] 0 d");
+        let expected = StrokeStyle {
+            width: 3.0,
+            cap: LineCap::Square,
+            join: LineJoin::Round,
+            ..default.clone()
+        };
+        assert_eq!(style, expected);
+        assert_eq!(stroke_style("", "1 J 0 J 1 j 0 j 9 J 9 j q 7 w Q"), default);
+        for bad_dash in ["[0 0]", "[-1 2]", "[/A]", "7"] {
+            let style = stroke_style("", &format!("{bad_dash} 5 d"));
+            assert_eq!(style, default, "{bad_dash}");
+        }
+        assert_eq!(stroke_style("", "[0 2] 0 d").dashes, [0.0, 2.0]);
+    }
+
+    #[test]
+    fn line_styles_are_read_from_a_state_dictionary() {
+        let state = "/ExtGState << /S << /LW 3 /LC 1 /LJ 2 /ML 4 /D [5 0 R 7] >> >>";
+        let expected = StrokeStyle {
+            width: 3.0,
+            cap: LineCap::Round,
+            join: LineJoin::Bevel,
+            miter_limit: 4.0,
+            dashes: vec![3.0, 4.0],
+            dash_phase: 7.0,
+        };
+        assert_eq!(stroke_style(state, "/S gs"), expected);
+        assert_eq!(stroke_style(state, "/Other gs gs"), StrokeStyle::default());
+    }
+
+    #[test]
+    fn a_state_dictionary_sets_the_opacity() {
+        let states = "/ExtGState << /S << /ca 0.5 /CA 7 /BM /Normal /SMask /None >> \
+                  /T << /CA 0.25 /BM [/Compatible] >> >>";
+        let (colors, skipped) = colors(states, "/S gs /T gs 1 g", &[]);
+        assert_eq!(colors, ["1,1,1,0.5", "0,0,0,0.25"]);
+        assert_eq!(skipped, []);
+    }
+
+    #[test]
+    fn what_cannot_be_drawn_yet_is_reported() {
+        let resources = "/ExtGState << /B << /BM /Multiply >> /M << /SMask << >> >> >> \
+                     /XObject << /I 5 0 R >>";
+        let image = stream("/Subtype /Image", "");
+        let page = format!("/Resources << {resources} >>");
+        let cases = [
+            ("(a) Tj", Skipped::Text),
+            ("[(a)] TJ", Skipped::Text),
+            ("(a) '", Skipped::Text),
+            ("1 1 (a) \"", Skipped::Text),
+            ("/I Do", Skipped::Images),
+            ("BI /W 1 ID a EI", Skipped::Images),
+            ("/Sh sh", Skipped::Shadings),
+            ("/B gs", Skipped::BlendModes),
+            ("/M gs", Skipped::SoftMasks),
+        ];
+        for (content, expected) in cases {
+            let list = draw_page(&page, content, &[&image]);
+            assert_eq!(list.items, [], "{content}");
+            assert_eq!(list.skipped.into_iter().collect::<Vec<_>>(), [expected]);
+        }
+        let list = draw_page(&page, "/Missing Do Do BT ET 5 Tr", &[&image]);
+        assert!(list.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_form_draws_with_its_matrix_box_and_resources() {
+        let form = stream(
+            "/Subtype /Form /Matrix [2 0 0 2 0 0] /BBox [0 0 9 9] \
+         /Resources << /ColorSpace << /C /DeviceRGB >> >>",
+            "/C cs 1 0 0 sc 1 1 m 2 2 l f q q Q Q Q Q 0 0 m",
+        );
+        let page = "/Resources << /XObject << /F 5 0 R >> >>";
+        let list = draw_page(page, "1 0 0 1 10 0 cm /F Do 0 0 m 1 1 l S", &[&form]);
+        assert_eq!(
+            sketch(&list),
+            [
+                "clip M10,200 L28,200 L28,182 L10,182 Z".to_string(),
+                "fill 1,0,0,1 M12,198 L14,196".into(),
+                "unclip".into(),
+                format!("stroke {BLACK} M10,200 L11,199"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_form_without_resources_uses_those_of_the_page() {
+        let form = stream("/Subtype /Form", "/C cs 1 0 0 sc 1 1 m 2 2 l f");
+        let page = "/Resources << /XObject << /F 5 0 R >> /ColorSpace << /C /DeviceRGB >> >>";
+        let list = draw_page(page, "/F Do", &[&form]);
+        assert_eq!(sketch(&list), ["fill 1,0,0,1 M1,199 L2,198"]);
+    }
+
+    #[test]
+    fn a_transparency_group_gets_its_opacity_as_a_whole() {
+        let group = stream("/Subtype /Form /Group << /S /Transparency >>", "1 1 m f");
+        let plain = stream("/Subtype /Form", "1 1 m f");
+        let page = "/Resources << /XObject << /G 5 0 R /F 6 0 R >> \
+                /ExtGState << /Half << /ca 0.5 >> >> >>";
+        let list = draw_page(page, "/G Do /Half gs /G Do /F Do", &[&group, &plain]);
+        assert_eq!(
+            sketch(&list),
+            [
+                "fill 0,0,0,1 M1,199",
+                "group 0.5",
+                "fill 0,0,0,1 M1,199",
+                "end",
+                "fill 0,0,0,0.5 M1,199",
+            ]
+        );
+    }
+
+    #[test]
+    fn forms_that_draw_themselves_end() {
+        let form = stream(
+            "/Subtype /Form /Resources << /XObject << /F 5 0 R >> >>",
+            "/F Do /F Do 1 1 m f",
+        );
+        let list = draw_page(
+            "/Resources << /XObject << /F 5 0 R >> >>",
+            "/F Do",
+            &[&form],
+        );
+        assert_eq!(sketch(&list), [format!("fill {BLACK} M1,199")]);
+    }
+
+    #[test]
+    fn a_page_that_draws_too_much_is_cut_and_says_so() {
+        // Each level draws the next one ten times: 10^9 lines in all.
+        let forms: Vec<String> = (5..14)
+            .map(|n| {
+                let next = format!(
+                    "/Subtype /Form /Resources << /XObject << /F {} 0 R >> >>",
+                    n + 1
+                );
+                stream(&next, &"/F Do ".repeat(10))
+            })
+            .chain([stream("/Subtype /Form", "0 0 1 1 re W n 1 1 m 2 2 l S")])
+            .collect();
+        let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
+        let list = draw_within(
+            10_000,
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "/Resources << /XObject << /F 5 0 R >> >>",
+            "/F Do",
+            &forms,
+        );
+        assert_eq!(list.skipped.iter().collect::<Vec<_>>(), [&Skipped::Rest]);
+        let count =
+            |wanted: fn(&Item) -> bool| list.items.iter().filter(|item| wanted(item)).count();
+        assert!(count(|item| matches!(item, Item::Stroke { .. })) > 900);
+        let clips = count(|item| matches!(item, Item::Clip { .. }));
+        assert_eq!(clips, count(|item| matches!(item, Item::Unclip)));
+    }
+
+    #[test]
+    fn numbers_that_are_missing_or_too_large_are_ignored() {
+        let huge = "9".repeat(400);
+        let list = draw(&format!(
+            "1 m {huge}.0 1 m 1 1 m {huge}.0 0 l 2 l 2 2 l \
+         1e300 cm 9 0 0 9 0 cm S"
+        ));
+        assert_eq!(sketch(&list), [format!("stroke {BLACK} M1,199 L2,198")]);
+    }
+
+    #[test]
+    fn forms_inside_forms_have_a_limit() {
+        let chain = |forms: usize| {
+            let mut objects: Vec<String> = (6..5 + forms)
+                .map(|next| {
+                    let resources = format!("/Resources << /XObject << /F {next} 0 R >> >>");
+                    stream(&format!("/Subtype /Form {resources}"), "/F Do")
+                })
+                .collect();
+            objects.push(stream("/Subtype /Form", "1 1 m f"));
+            let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+            let list = draw_page(
+                "/Resources << /XObject << /F 5 0 R >> >>",
+                "/F Do",
+                &objects,
+            );
+            (list.items.len(), list.skipped.contains(&Skipped::Rest))
+        };
+        assert_eq!(chain(MAX_FORM_DEPTH), (1, false));
+        assert_eq!(chain(MAX_FORM_DEPTH + 1), (0, true));
+    }
+
+    #[test]
+    fn saved_states_have_a_limit() {
+        let nested = |states: usize| {
+            let list = draw(&("q ".repeat(states) + "1 1 m f"));
+            (list.items.len(), list.skipped.contains(&Skipped::Rest))
+        };
+        assert_eq!(nested(MAX_SAVED), (1, false));
+        assert_eq!(nested(MAX_SAVED + 1), (0, true));
+    }
+
+    /// Whether a line inside the layer `properties` is drawn, in a file where
+    /// object 5 is a layer that is on and object 6 one that is off.
+    fn layer_is_drawn(config: &str, properties: &str) -> bool {
+        let layer = "<< /Type /OCG /Name (Layer) >>";
+        let catalog = format!(
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D {config} >> >>"
+        );
+        let page = format!("/Resources << /Properties << /P {properties} >> >>");
+        let list = draw_file(&catalog, &page, "/OC /P BDC 1 1 m f EMC", &[layer, layer]);
+        !list.items.is_empty()
+    }
+
+    #[test]
+    fn layers_are_drawn_when_they_are_on() {
+        let off = "<< /OFF [6 0 R] >>";
+        assert!(layer_is_drawn(off, "5 0 R"));
+        assert!(!layer_is_drawn(off, "6 0 R"));
+        assert!(layer_is_drawn("<< >>", "6 0 R"));
+        let base_off = "<< /BaseState /OFF /ON [5 0 R] >>";
+        assert!(layer_is_drawn(base_off, "5 0 R"));
+        assert!(!layer_is_drawn(base_off, "6 0 R"));
+        assert!(layer_is_drawn(off, "<< /Type /Other >>"));
+        assert!(layer_is_drawn(off, "7 0 R"));
+    }
+
+    #[test]
+    fn a_group_of_layers_has_a_rule() {
+        let drawn = |membership: &str| {
+            let properties = format!("<< /Type /OCMD {membership} >>");
+            layer_is_drawn("<< /OFF [6 0 R] >>", &properties)
+        };
+        assert!(drawn("/OCGs 5 0 R"));
+        assert!(!drawn("/OCGs 6 0 R"));
+        assert!(drawn("/OCGs []"));
+        assert!(drawn(""));
+        for (policy, [on, off, both]) in [
+            ("", [true, false, true]),
+            ("/P /AnyOn", [true, false, true]),
+            ("/P /AllOn", [true, false, false]),
+            ("/P /AnyOff", [false, true, true]),
+            ("/P /AllOff", [false, true, false]),
+        ] {
+            assert_eq!(drawn(&format!("{policy} /OCGs [5 0 R]")), on, "{policy}");
+            assert_eq!(drawn(&format!("{policy} /OCGs [6 0 R]")), off, "{policy}");
+            let mixed = drawn(&format!("{policy} /OCGs [5 0 R null 6 0 R]"));
+            assert_eq!(mixed, both, "{policy}");
+        }
+    }
+
+    #[test]
+    fn what_is_in_a_hidden_layer_changes_the_state_but_draws_nothing() {
+        let catalog = "<< /Type /Catalog /Pages 2 0 R /OCProperties << /D << /OFF [5 0 R] >> >> >>";
+        let page = "/Resources << /Properties << /Off 5 0 R >> \
+                /XObject << /Hidden 6 0 R /Image 7 0 R /Form 8 0 R /Open 9 0 R >> >>";
+        let hidden = stream("/Subtype /Form /OC 5 0 R", "9 9 m f");
+        let image = stream("/Subtype /Image", "");
+        let form = stream("/Subtype /Form", "8 8 m f EMC EMC");
+        let open = stream(
+            "/Subtype /Form /Resources << /Properties << /Off 5 0 R >> >>",
+            "/OC /Off BDC",
+        );
+        let draw = |content: &str| {
+            let others = ["<< /Type /OCG >>", &hidden, &image, &form, &open];
+            draw_file(catalog, page, content, &others)
+        };
+        let list = draw(
+            "/OC /Off BDC 1 0 0 rg /Span BMC 1 1 m B EMC (a) Tj /Image Do BI ID EI /Sh sh /Form Do \
+         0 0 1 1 re W f EMC 2 2 m f EMC 3 3 m f /Hidden Do",
+        );
+        assert_eq!(
+            sketch(&list),
+            [
+                "clip M0,200 L1,200 L1,199 L0,199 Z",
+                "fill 1,0,0,1 M2,198",
+                "fill 1,0,0,1 M3,197",
+                "unclip",
+            ]
+        );
+        assert!(list.skipped.is_empty(), "{:?}", list.skipped);
+        // Layers begin and end inside their own content.
+        assert_eq!(draw("/Open Do 1 1 m f").items.len(), 1);
+        let kept = draw("/OC /Off BDC /Form Do 1 1 m f EMC /Off /Off BDC 1 1 m f");
+        assert_eq!(kept.items.len(), 1);
+    }
+}

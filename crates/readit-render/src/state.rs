@@ -6,6 +6,10 @@ use crate::color::ColorSpace;
 use crate::display_list::{Color, LineCap, LineJoin, StrokeStyle};
 use crate::geometry::Matrix;
 
+/// By their number in a file.
+const LINE_CAPS: [LineCap; 3] = [LineCap::Butt, LineCap::Round, LineCap::Square];
+const LINE_JOINS: [LineJoin; 3] = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel];
+
 #[derive(Debug, Clone)]
 pub(crate) struct State {
     /// From the current coordinates to the page.
@@ -35,33 +39,31 @@ impl State {
         }
     }
 
+    fn style_mut(&mut self) -> &mut StrokeStyle {
+        Arc::make_mut(&mut self.style)
+    }
+
     pub(crate) fn set_line_width(&mut self, width: f64) {
-        Arc::make_mut(&mut self.style).width = width.abs();
+        self.style_mut().width = width.abs();
     }
 
     pub(crate) fn set_miter_limit(&mut self, limit: f64) {
-        Arc::make_mut(&mut self.style).miter_limit = limit;
+        self.style_mut().miter_limit = limit;
     }
 
     pub(crate) fn set_line_cap(&mut self, number: f64) {
-        let cap = [LineCap::Butt, LineCap::Round, LineCap::Square];
-        if let Some(cap) = choice(number, cap) {
-            Arc::make_mut(&mut self.style).cap = cap;
-        }
+        choose(&mut self.style_mut().cap, number, LINE_CAPS);
     }
 
     pub(crate) fn set_line_join(&mut self, number: f64) {
-        let join = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel];
-        if let Some(join) = choice(number, join) {
-            Arc::make_mut(&mut self.style).join = join;
-        }
+        choose(&mut self.style_mut().join, number, LINE_JOINS);
     }
 
     /// Lengths that make no dashes give a solid line.
     pub(crate) fn set_dashes(&mut self, dashes: Vec<f64>, phase: f64) {
         let total: f64 = dashes.iter().sum();
         let valid = dashes.iter().all(|length| *length >= 0.0) && total > 0.0 && total.is_finite();
-        let style = Arc::make_mut(&mut self.style);
+        let style = self.style_mut();
         (style.dashes, style.dash_phase) = if valid {
             (dashes, phase)
         } else {
@@ -70,8 +72,12 @@ impl State {
     }
 }
 
-fn choice<T: Copy>(number: f64, options: [T; 3]) -> Option<T> {
-    options.get(usize::try_from(number as i64).ok()?).copied()
+/// Sets `value` to the option with that `number`, if there is one.
+fn choose<T: Copy>(value: &mut T, number: f64, options: [T; 3]) {
+    let index = usize::try_from(number as i64);
+    if let Some(option) = index.ok().and_then(|index| options.get(index)) {
+        *value = *option;
+    }
 }
 
 /// Fills and strokes have separate colors.
