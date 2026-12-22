@@ -31,6 +31,11 @@ detrás de interfaces que permiten sustituirlos.
 | M5 | Imágenes |
 | M6 | Rendimiento: paralelismo, mosaicos, caché, benchmarks |
 
+## Pendiente
+
+- **PDF cifrados:** leerlos y descifrarlos (`/Encrypt`, con contraseña o con la
+  contraseña vacía). Hoy `readit info` solo avisa de que el archivo está cifrado.
+
 ## Compilar
 
 Requisitos: Rust estable (`rustup`).
