@@ -1,0 +1,2 @@
+# Git must not change the ends of line inside them, not even on Windows.
+*.pdf binary
