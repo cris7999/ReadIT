@@ -115,7 +115,7 @@ fn own_rotation(doc: &Document, id: ObjectId, node: &Dictionary) -> Result<Optio
 
 /// A rectangle written as an array of four numbers (or references to
 /// them), or `None`.
-fn rect(doc: &Document, object: &Object) -> Result<Option<Rect>> {
+pub(crate) fn rect(doc: &Document, object: &Object) -> Result<Option<Rect>> {
     let Object::Array(items) = doc.resolve(object)? else {
         return Ok(None);
     };

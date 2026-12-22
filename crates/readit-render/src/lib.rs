@@ -11,6 +11,7 @@ pub mod geometry;
 mod image;
 mod interpreter;
 mod layers;
+pub mod page_text;
 pub mod picture;
 pub mod rasterizer;
 mod resources;
@@ -18,4 +19,4 @@ mod state;
 mod text;
 pub mod vello;
 
-pub use interpreter::{display_list, page_size};
+pub use interpreter::{display_list, page_size, page_text, shown_area};

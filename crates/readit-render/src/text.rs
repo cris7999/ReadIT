@@ -7,7 +7,7 @@ use readit_core::object::{Object, ObjectId};
 
 use crate::dict::number;
 use crate::display_list::{FillRule, Item, Shape, Skipped};
-use crate::font::{DrawnFont, Font, Letter, OutlinedFont};
+use crate::font::{DrawnFont, Font, Letter, Meanings, OutlinedFont};
 use crate::geometry::{Matrix, Path};
 use crate::interpreter::{Interpreter, last_numbers};
 use crate::resources::{FontEntry, Resources};
@@ -20,6 +20,8 @@ const FONT_WORK: usize = 64 << 10;
 #[derive(Clone)]
 pub(crate) struct TextStyle {
     font: Option<Rc<Font>>,
+    /// Only to read text.
+    meanings: Option<Rc<Meanings>>,
     size: f64,
     letter_space: f64,
     word_space: f64,
@@ -34,6 +36,7 @@ impl Default for TextStyle {
     fn default() -> Self {
         Self {
             font: None,
+            meanings: None,
             size: 0.0,
             letter_space: 0.0,
             word_space: 0.0,
@@ -294,11 +297,29 @@ impl Interpreter<'_> {
         while !self.stopped
             && let Some((letter, length)) = font.letter(text)
         {
-            text = &text[length..];
-            if !self.is_hidden() {
+            let (code, rest) = text.split_at(length);
+            text = rest;
+            if self.reader.is_some() {
+                self.read_letter(code, letter.advance, font.is_vertical());
+            } else if !self.is_hidden() {
                 self.draw_letter(font, &letter);
             }
             self.finish_letter(letter.advance, letter.is_space);
+        }
+    }
+
+    fn read_letter(&mut self, code: &[u8], advance: f64, is_vertical: bool) {
+        let meanings = self.state.text.meanings.as_ref();
+        let Some(text) = meanings.and_then(|meanings| meanings.text(code)) else {
+            return;
+        };
+        if self.is_hidden() {
+            return;
+        }
+        self.spend(0, 1);
+        let matrix = self.letter_matrix().then(&self.state.matrix);
+        if let Some(reader) = &mut self.reader {
+            reader.add(&text, &matrix, advance, is_vertical);
         }
     }
 
@@ -385,6 +406,11 @@ impl Interpreter<'_> {
             if self.stopped {
                 return;
             }
+            if self.reader.is_some() {
+                self.read_letter(&[*code], font.advance(*code), false);
+                self.finish_letter(font.advance(*code), *code == b' ');
+                continue;
+            }
             let is_visible = (mode.fill || mode.stroke) && !self.is_hidden();
             if is_visible && let Some((id, content)) = font.content(self.doc, *code) {
                 self.nest(id, |inner| inner.draw_content(font, &content, resources));
@@ -404,8 +430,29 @@ impl Interpreter<'_> {
     pub(crate) fn set_font(&mut self, entry: Option<&FontEntry>, size: f64) {
         // No file has an object 0.
         let missing = FontEntry::Shared(ObjectId::new(0, 0));
+        let entry = entry.unwrap_or(&missing);
         self.state.text.size = size;
-        self.state.text.font = self.font(entry.unwrap_or(&missing));
+        self.state.text.font = self.font(entry);
+        if self.reader.is_some() {
+            self.state.text.meanings = Some(self.meanings(entry));
+        }
+    }
+
+    /// What the codes of a font mean, read only the first time.
+    fn meanings(&mut self, entry: &FontEntry) -> Rc<Meanings> {
+        let (id, object) = match entry {
+            FontEntry::Shared(id) => (Some(*id), Object::Reference(*id)),
+            FontEntry::Own(object, _) => (None, object.clone()),
+        };
+        if let Some(known) = id.and_then(|id| self.meanings.get(&id)) {
+            return known.clone();
+        }
+        self.spend(FONT_WORK, 0);
+        let meanings = Rc::new(Meanings::read(self.doc, &object));
+        if let Some(id) = id {
+            self.meanings.insert(id, meanings.clone());
+        }
+        meanings
     }
 
     /// The font of `entry`, read only the first time.
@@ -438,7 +485,7 @@ impl Interpreter<'_> {
 mod tests {
     use crate::display_list::{DisplayList, Item, Shape, Skipped};
     use crate::geometry::{Matrix, Point};
-    use crate::interpreter::tests::{draw_page, sketch, stream};
+    use crate::interpreter::tests::{draw_page, page_document, sketch, stream};
 
     // In these fonts, made by scripts/make_test_fonts.py, A is a square half
     // as wide as the size and advances 0.6; B is a triangle and advances 0.7.
@@ -1038,5 +1085,61 @@ mod tests {
         let resources = format!("/Resources << /Font << /F {font} >> >>");
         let list = draw_page(&resources, "BT /F 10 Tf (A) Tj ET", &[&file("", UNICODE)]);
         assert_eq!(places(&list), ["A 0,200"]);
+    }
+
+    /// How many times the page that shows `content` with `font` has `words`.
+    fn count(font: &str, others: &[&str], content: &str, words: &str) -> usize {
+        let mut objects = vec![font];
+        objects.extend(others);
+        let resources = "/Resources << /Font << /F 5 0 R >> >>";
+        let doc = page_document(resources, content, &objects);
+        let pages = doc.pages().expect("should have pages");
+        let text = crate::page_text(&doc, &pages[0]).expect("should be read");
+        let query = crate::page_text::Query::new(words).expect("some words");
+        text.find(&query).len()
+    }
+
+    #[test]
+    fn text_is_read_by_the_names_of_its_letters() {
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+             /Encoding << /Differences [1 /ntilde /fi] >> >>";
+        // Also if it cannot be seen, as over a scanned page.
+        let content = "BT /F 10 Tf 3 Tr (Espa\\001a) Tj 20 0 Td (\\002n) Tj ET";
+        assert_eq!(count(font, &[], content, "españa fin"), 1);
+        let hidden = "/OC /none BDC BT /F 10 Tf (a) Tj ET EMC";
+        assert_eq!(count(font, &[], hidden, "a"), 1);
+    }
+
+    #[test]
+    fn text_is_read_by_the_table_of_its_font() {
+        let map = "/CIDInit /ProcSet findresource begin begincmap \
+             1 begincodespacerange <0000> <ffff> endcodespacerange \
+             2 beginbfchar <0001> <0068> <0002> <006F006C0061> endbfchar endcmap";
+        let map = stream("", map);
+        let font = "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R \
+             /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /DW 600 >>] >>";
+        let content = "BT /F 10 Tf <00010002> Tj ET";
+        assert_eq!(count(font, &[&map], content, "hola"), 1);
+        assert_eq!(count(font, &[&map], content, "ho"), 1);
+        // One byte, and the table says nothing of the second code.
+        let simple = "<< /Type /Font /Subtype /TrueType /ToUnicode 6 0 R >>";
+        let content = "BT /F 10 Tf (\\001A) Tj ET";
+        assert_eq!(count(simple, &[&map], content, "ha"), 1);
+    }
+
+    #[test]
+    fn text_is_read_inside_forms_and_in_drawn_fonts() {
+        let letter = stream("", "600 0 d0 0 0 500 500 re f");
+        let font = "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] \
+             /CharProcs << /A 6 0 R >> /Encoding << /Differences [65 /A] >> \
+             /FirstChar 65 /Widths [600] >>";
+        assert_eq!(count(font, &[&letter], "BT /F 10 Tf (AA) Tj ET", "aa"), 1);
+        let resources = "/Resources << /Font << /F 5 0 R >> /XObject << /X 6 0 R >> >>";
+        let form = stream("/Subtype /Form", "BT /F 10 Tf (in) Tj ET");
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+        let doc = page_document(resources, "/X Do", &[font, &form]);
+        let pages = doc.pages().expect("should have pages");
+        let text = crate::page_text(&doc, &pages[0]).expect("should be read");
+        assert_eq!(text.len(), 2);
     }
 }

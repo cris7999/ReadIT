@@ -39,7 +39,7 @@ enum Glyphs {
 }
 
 /// What is known of the characters of a font.
-struct Characters {
+pub(crate) struct Characters {
     /// `/ToUnicode`.
     by_code: Option<CMap>,
     by_cid: Option<CMap>,
@@ -135,7 +135,7 @@ impl CompositeFont {
 }
 
 /// The CMap under `key`: one with a name, or one in the file.
-fn read_cmap(doc: &Document, dict: &Dictionary, key: &str) -> Option<CMap> {
+pub(super) fn read_cmap(doc: &Document, dict: &Dictionary, key: &str) -> Option<CMap> {
     if let Object::Name(name) = entry(doc, dict, key) {
         return named_cmap(CMapName::from_bytes(name.as_bytes()));
     }
@@ -207,7 +207,7 @@ fn mapped_glyph(map: &[u8], cid: u32) -> Option<GlyphId> {
 }
 
 impl Characters {
-    fn read(doc: &Document, dict: &Dictionary, descendant: &Dictionary) -> Self {
+    pub(super) fn read(doc: &Document, dict: &Dictionary, descendant: &Dictionary) -> Self {
         let by_cid = collection(doc, descendant);
         let is_name = |dict, key, name: &str| matches!(entry(doc, dict, key), Object::Name(found) if found == Name::from(name));
         Self {
@@ -218,12 +218,16 @@ impl Characters {
         }
     }
 
-    fn get(&self, code: u32, cid: u32) -> Option<char> {
+    pub(super) fn text(&self, code: u32, cid: u32) -> Option<BfString> {
         if self.are_codes {
-            return char::from_u32(code);
+            return char::from_u32(code).map(BfString::Char);
         }
         let find = |map: &Option<CMap>, code| map.as_ref()?.lookup_bf_string(code);
-        match find(&self.by_code, code).or_else(|| find(&self.by_cid, cid))? {
+        find(&self.by_code, code).or_else(|| find(&self.by_cid, cid))
+    }
+
+    fn get(&self, code: u32, cid: u32) -> Option<char> {
+        match self.text(code, cid)? {
             BfString::Char(character) => Some(character),
             BfString::String(text) => text.chars().next(),
         }

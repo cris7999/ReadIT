@@ -10,6 +10,7 @@ pub mod error;
 mod filter;
 pub mod image;
 mod lexer;
+pub mod navigation;
 pub mod object;
 mod object_stream;
 pub mod page;

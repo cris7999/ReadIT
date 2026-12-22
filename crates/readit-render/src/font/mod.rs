@@ -2,6 +2,7 @@
 
 mod composite;
 mod drawn;
+mod meaning;
 mod names;
 mod program;
 mod simple;
@@ -20,6 +21,7 @@ use crate::geometry::{Path, Point};
 use crate::layers::Layers;
 use composite::CompositeFont;
 pub(crate) use drawn::DrawnFont;
+pub(crate) use meaning::Meanings;
 use program::{FontProgram, GlyphId};
 use simple::SimpleFont;
 use standard::Substitute;

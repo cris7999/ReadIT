@@ -9,15 +9,16 @@ use readit_core::content::Content;
 use readit_core::document::Document;
 use readit_core::error::Result;
 use readit_core::object::{Dictionary, Object, ObjectId, Stream};
-use readit_core::page::{Page, Rotation};
+use readit_core::page::{Page, Rect, Rotation};
 
 use crate::color::ColorSpace;
 use crate::dict::{entry, number, number_array};
 use crate::display_list::{Color, DisplayList, FillRule, Item, Shape, Skipped};
-use crate::font::Font;
+use crate::font::{Font, Meanings};
 use crate::geometry::{Matrix, Path, Point};
 use crate::image::Image;
 use crate::layers::Layers;
+use crate::page_text::{Area, PageText, TextReader};
 use crate::resources::{FontEntry, Form, Resources, XObject};
 use crate::state::{Side, State};
 use crate::text::TextObject;
@@ -56,19 +57,53 @@ pub fn display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
 }
 
 fn display_list_within(doc: &Document, page: &Page, max_parts: usize) -> Result<DisplayList> {
-    let content = doc.page_content(page)?;
-    let layers = Layers::read(doc);
-    let resources = Resources::read(doc, &layers, &page.resources);
-    let (width, height, matrix) = page_space(page);
-    let mut interpreter = Interpreter::new(doc, layers, matrix, max_parts);
-    interpreter.run(&content, &resources);
-    interpreter.close_clips(0);
+    let interpreter = run_page(doc, page, max_parts, None)?;
+    let (width, height) = page_size(page);
     Ok(DisplayList {
         width,
         height,
         items: interpreter.items,
         skipped: interpreter.skipped,
     })
+}
+
+/// The text of `page`, also what cannot be seen, such as that of scanned
+/// pages.
+pub fn page_text(doc: &Document, page: &Page) -> Result<PageText> {
+    let reader = Some(TextReader::default());
+    let interpreter = run_page(doc, page, MAX_PARTS, reader)?;
+    Ok(interpreter.reader.unwrap_or_default().finish())
+}
+
+/// Runs the whole content of `page`: to read it if there is a `reader`, or
+/// else to draw it.
+fn run_page<'a>(
+    doc: &'a Document,
+    page: &Page,
+    max_parts: usize,
+    reader: Option<TextReader>,
+) -> Result<Interpreter<'a>> {
+    let content = doc.page_content(page)?;
+    let layers = Layers::read(doc);
+    let resources = Resources::read(doc, &layers, &page.resources);
+    let (_, _, matrix) = page_space(page);
+    let mut interpreter = Interpreter::new(doc, layers, matrix, max_parts);
+    interpreter.reader = reader;
+    interpreter.run(&content, &resources);
+    interpreter.close_clips(0);
+    Ok(interpreter)
+}
+
+/// Where a box of `page` is once the page is shown.
+pub fn shown_area(page: &Page, area: &Rect) -> Area {
+    let (_, _, matrix) = page_space(page);
+    let corner = |x, y| matrix.apply(Point::new(x, y));
+    Area::new([
+        corner(area.left(), area.bottom()),
+        corner(area.right(), area.bottom()),
+        corner(area.right(), area.top()),
+        corner(area.left(), area.top()),
+    ])
 }
 
 /// The width and height of `page` as shown, in points.
@@ -98,6 +133,9 @@ pub(crate) struct Interpreter<'a> {
     /// a layer that is not drawn.
     marks: Vec<bool>,
     items: Vec<Item>,
+    /// If there is one, the page is read and not drawn.
+    pub(crate) reader: Option<TextReader>,
+    pub(crate) meanings: HashMap<ObjectId, Rc<Meanings>>,
     pub(crate) skipped: BTreeSet<Skipped>,
     pub(crate) state: State,
     saved: Vec<State>,
@@ -126,6 +164,8 @@ impl<'a> Interpreter<'a> {
             layers,
             marks: Vec::new(),
             items: Vec::new(),
+            reader: None,
+            meanings: HashMap::new(),
             skipped: BTreeSet::new(),
             state: State::new(matrix),
             saved: Vec::new(),
@@ -203,7 +243,9 @@ impl<'a> Interpreter<'a> {
 
     pub(crate) fn push(&mut self, item: Item) {
         self.spend(0, 1);
-        self.items.push(item);
+        if self.reader.is_none() {
+            self.items.push(item);
+        }
     }
 
     // Paths.
@@ -532,7 +574,7 @@ impl<'a> Interpreter<'a> {
         resources: &Resources,
     ) -> bool {
         if operator == b"BI" {
-            if !self.is_hidden() {
+            if !self.is_hidden() && self.reader.is_none() {
                 self.draw_inline_image(operands, resources);
             }
             return true;
@@ -575,6 +617,9 @@ impl<'a> Interpreter<'a> {
         if let Some(known) = self.xobjects.get(&id) {
             return known.clone();
         }
+        if self.reader.is_some() && self.is_image(id) {
+            return XObject::Nothing;
+        }
         let xobject = XObject::read(self.doc, &self.layers, id, resources, self.work_left);
         let work = match &xobject {
             XObject::Form(form) => form.resources.as_ref().map_or(0, Resources::len) * FORM_WORK,
@@ -584,6 +629,14 @@ impl<'a> Interpreter<'a> {
         self.spend(work, 0);
         self.xobjects.insert(id, xobject.clone());
         xobject
+    }
+
+    fn is_image(&self, id: ObjectId) -> bool {
+        let stream = self.doc.stream(&Object::Reference(id));
+        let Ok(Some(stream)) = stream else {
+            return false;
+        };
+        matches!(entry(self.doc, &stream.dict, "Subtype"), Object::Name(kind) if kind.as_bytes() == b"Image")
     }
 
     /// The operator `BI`: an image written in the content.
@@ -747,13 +800,11 @@ pub(crate) mod tests {
         draw_within(MAX_PARTS, catalog, page, content, others)
     }
 
-    fn draw_within(
-        max_parts: usize,
-        catalog: &str,
-        page: &str,
-        content: &str,
-        others: &[&str],
-    ) -> DisplayList {
+    pub(crate) fn page_document(page: &str, content: &str, others: &[&str]) -> Document {
+        document("<< /Type /Catalog /Pages 2 0 R >>", page, content, others)
+    }
+
+    fn document(catalog: &str, page: &str, content: &str, others: &[&str]) -> Document {
         let page = format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 4 0 R {page} >>"
         );
@@ -765,7 +816,17 @@ pub(crate) mod tests {
             &content,
         ];
         objects.extend(others);
-        let doc = Document::from_bytes(pdf(&objects)).expect("should open");
+        Document::from_bytes(pdf(&objects)).expect("should open")
+    }
+
+    fn draw_within(
+        max_parts: usize,
+        catalog: &str,
+        page: &str,
+        content: &str,
+        others: &[&str],
+    ) -> DisplayList {
+        let doc = document(catalog, page, content, others);
         let pages = doc.pages().expect("should have a page");
         display_list_within(&doc, &pages[0], max_parts).expect("should be drawn")
     }
