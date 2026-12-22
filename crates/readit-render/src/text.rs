@@ -340,7 +340,7 @@ impl Interpreter<'_> {
             0.0,
             0.0,
             1.0,
-            -letter.origin.x * stretch,
+            -letter.origin.x,
             -letter.origin.y,
         ]);
         let place = place.then(&self.letter_matrix());
@@ -735,6 +735,7 @@ mod tests {
         // 7 is not in the font: it takes its place and draws nothing.
         let expected = ["A 0,200", "B 3,200", "A 7,200", "A 18,200"];
         assert_eq!(places(&list), expected);
+        assert!(list.skipped.is_empty());
         // 0 is what the font draws for what it does not have.
         let content = "BT /F 10 Tf <0000> Tj ET";
         let list = composite("/Encoding /Identity-H", descendant, &[&program], content);
@@ -816,6 +817,18 @@ mod tests {
             shown("/W2 [5 [-900 100 200] 9 9 -1 0 0]"),
             ["A 49,102", "B 50,109"]
         );
+    }
+
+    #[test]
+    fn a_narrowed_letter_is_centered_in_vertical_text() {
+        let descendant = "<< /Subtype /CIDFontType2 /BaseFont /Arial /DW 333 >>";
+        let content = "BT /F 10 Tf 50 100 Td <0024> Tj ET";
+        let list = composite("/Encoding /Identity-V", descendant, &[], content);
+        let [Item::Glyph { shape, .. }] = &list.items[..] else {
+            panic!("should draw one letter");
+        };
+        // Half of its width to the left of the line.
+        assert_eq!(round(shape.transform.0[4]), 48.335);
     }
 
     #[test]
