@@ -75,6 +75,17 @@ que `readit` todavía no lee: 4 cifrados y 5 con otras partes dañadas.
 Para probar la reconstrucción de la `xref` se quita además el `startxref` a los
 1093 archivos que coinciden: todos dan las mismas páginas que con su `xref`.
 
+### Dibujo, comparado con PDFium
+
+Se dibuja la página 1 de cada archivo a 72 ppp con `readit render` y con PDFium
+(`pypdfium2`), quitándole a PDFium el texto, las imágenes y los sombreados, que
+ReadIT todavía no dibuja. Resultado del 2026-12-22: 1081 páginas comparadas; en
+901 la diferencia media es de 0,1 o menos sobre 255, y en 963 de 1 o menos.
+Ningún cierre ni cuelgue; la página más lenta tarda unas décimas de segundo.
+Casi todas las demás tienen algo pendiente que `readit` avisa que no dibuja. El
+resto son diferencias de estilo: PDFium ajusta los rectángulos al píxel y
+convierte el CMYK de otra manera.
+
 > **Importante (WSL + app de Claude):** con la carpeta abierta como
 > `\\wsl.localhost\ubuntu\home\cris\ReadIT`, la app pierde el acceso (error
 > `EISDIR`) durante cualquier comando largo o bloqueante (`cargo-mutants`,

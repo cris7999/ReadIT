@@ -3,8 +3,9 @@
 Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
-> Estado: **M1 — hecho**. Lee la estructura de un PDF (`readit info`); todavía
-> no dibuja páginas (eso llega en M2).
+> Estado: **M2 — hecho**. Lee la estructura de un PDF (`readit info`) y dibuja
+> los trazados y rellenos de sus páginas (`readit render`). El texto llega en M4
+> y las imágenes en M5.
 
 ## Arquitectura
 
@@ -34,11 +35,16 @@ detrás de interfaces que permiten sustituirlos.
 ## Pendiente
 
 - **PDF cifrados:** leerlos y descifrarlos (`/Encrypt`, con contraseña o con la
-  contraseña vacía). Hoy `readit info` solo avisa de que el archivo está cifrado.
+  contraseña vacía). Hoy `readit` solo avisa de que el archivo está cifrado.
+- **Dibujo:** patrones, sombreados, modos de fusión, máscaras y colores exactos
+  (tintas planas, `Indexed`, `Lab`, perfiles ICC). Hoy `readit render` avisa de
+  lo que falta en cada página.
+- **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
+- **Filtros:** ASCIIHex, ASCII85, LZW y RunLength.
 
 ## Compilar
 
-Requisitos: Rust estable (`rustup`).
+Requisitos: Rust estable, 1.89 o posterior (`rustup`).
 
 ```sh
 cargo build --workspace
@@ -67,6 +73,14 @@ Lee tablas `xref` clásicas, *cross-reference streams* y *object streams*
 (`/XRefStm`), y el filtro FlateDecode con predictores PNG. Si la `xref` está
 rota, la reconstruye buscando los objetos por todo el archivo. Todavía no
 descifra PDFs cifrados: lo indica y no muestra sus metadatos.
+
+```sh
+cargo run --release -p readit-cli -- render documento.pdf 1 pagina.png 150
+```
+
+Dibuja una página (la 1) en un PNG a los puntos por pulgada indicados (150 si no
+se dice nada). El dibujo lo hace [`vello_cpu`](https://crates.io/crates/vello_cpu)
+con varios hilos.
 
 ## Documentación
 

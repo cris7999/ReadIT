@@ -63,5 +63,9 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **CTM** | *Current Transformation Matrix*: convierte coordenadas de usuario en coordenadas de dispositivo. |
 | **Path** | Figura formada por segmentos y curvas, que luego se rellena o se traza. |
 | **Display list** | Representación intermedia de ReadIT: lista de órdenes de dibujo ya interpretadas, independiente del rasterizador. |
+| **Form XObject** | Trozo de contenido con sus propios recursos que se dibuja como una unidad (`Do`), a menudo repetido. |
+| **Transparency group** | Form que se dibuja aparte y luego se coloca en la página con una sola opacidad. |
+| **Layer** | Capa que se puede ocultar (*optional content*, `/OCG`); un `/OCMD` agrupa varias con una regla. |
+| **Clip** | Recorte: solo se dibuja lo que cae dentro de él. |
 | **Rasterizer** | Componente que convierte la display list en píxeles. En ReadIT está detrás de un *trait*. |
 | **Tile** | Fragmento rectangular de una página rasterizada que se sube a la GPU como textura. |
