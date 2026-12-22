@@ -67,5 +67,11 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Transparency group** | Form que se dibuja aparte y luego se coloca en la página con una sola opacidad. |
 | **Layer** | Capa que se puede ocultar (*optional content*, `/OCG`); un `/OCMD` agrupa varias con una regla. |
 | **Clip** | Recorte: solo se dibuja lo que cae dentro de él. |
+| **Font program** | El archivo de una fuente (TrueType, Type 1 o CFF), normalmente dentro del PDF. Está detrás de un *trait*. |
+| **Glyph** | El dibujo de una letra dentro de una fuente, identificado por un número. |
+| **Encoding** | Tabla que dice qué letra (por nombre) es cada código de un byte. |
+| **CMap / CID** | En fuentes con códigos de varios bytes, el CMap convierte cada código en un CID, el número de carácter que lleva al glifo. |
+| **Standard fonts** | Las 14 fuentes que un PDF puede usar sin incluirlas (Helvetica, Times, Courier…). ReadIT lleva equivalentes, que también sustituyen a las que faltan. |
+| **Type 3 font** | Fuente cuyas letras son trozos de contenido, como un form. |
 | **Rasterizer** | Componente que convierte la display list en píxeles. En ReadIT está detrás de un *trait*. |
 | **Tile** | Fragmento rectangular de una página rasterizada que se sube a la GPU como textura. |

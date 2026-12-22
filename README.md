@@ -3,9 +3,8 @@
 Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
-> Estado: **M3 — hecho**. Ya hay ventana: abre un PDF, se desplaza por sus
-> páginas y hace zoom. De momento dibuja trazados y rellenos; el texto llega en
-> M4 y las imágenes en M5.
+> Estado: **M4 — hecho**. La ventana abre un PDF, se desplaza por sus páginas y
+> hace zoom, y ya muestra el texto. Las imágenes llegan en M5.
 
 ## Arquitectura
 
@@ -42,7 +41,15 @@ detrás de interfaces que permiten sustituirlos.
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
 - **Zoom muy alto:** a partir de 8192 píxeles por lado la página se estira en vez
   de dibujarse de nuevo; los mosaicos llegan en M6.
-- **Filtros:** ASCIIHex, ASCII85, LZW y RunLength.
+- **Páginas trampa:** hay topes de trabajo y de memoria, pero una hecha a propósito
+  con millones de letras o líneas aún puede tardar unos 25 s y ocupar 1,2 GB (M6).
+- **Filtros:** LZW y RunLength.
+- **Fuentes que no vienen en el archivo:** se usa una parecida de las 14 básicas,
+  y la ventana avisa. Faltan las letras chinas, japonesas y coreanas, para las
+  que habría que usar las fuentes del sistema.
+- **Fuentes dañadas:** un índice de letras desordenado o con cabecera errónea deja
+  letras sin dibujar (al menos 3 archivos de los 1131 de prueba).
+- **Texto:** seleccionar, copiar y buscar.
 
 ## Compilar
 
@@ -90,8 +97,9 @@ CreationDate:   2024-04-01 11:58:12 UTC
 
 Lee tablas `xref` clásicas, *cross-reference streams* y *object streams*
 (PDF 1.5+), archivos con actualizaciones incrementales e híbridos
-(`/XRefStm`), y el filtro FlateDecode con predictores PNG. Si la `xref` está
-rota, la reconstruye buscando los objetos por todo el archivo. Todavía no
+(`/XRefStm`), y los filtros FlateDecode (con predictores PNG), ASCIIHex y
+ASCII85. Si la `xref` está rota, la reconstruye buscando los objetos por todo el
+archivo. Todavía no
 descifra PDFs cifrados: lo indica y no muestra sus metadatos.
 
 ```sh

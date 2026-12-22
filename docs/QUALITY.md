@@ -69,6 +69,11 @@ sobre las funciones de más riesgo (`-F`), para no frenar el trabajo.
 ejecutan entera sin pantalla (`egui::Context::run_ui`), con teclas y archivos de
 verdad; además se comprobó en la pantalla de WSL.
 
+**Estado al cerrar M4 (2026-12-22):** dos funciones quedan en CRAP 10,0 justo, con
+el 100 % cubierto: las que dan nombre a cada `Skipped`. Son un `match` con una
+línea por caso; partirlo quitaría la comprobación de que no falta ninguno.
+Las fuentes mínimas de los tests las genera `scripts/make_test_fonts.py`.
+
 ## Corpus de PDF reales
 
 Los tests usan sobre todo PDF generados por nosotros, así que no detectan lo que
@@ -88,8 +93,18 @@ Para probar la reconstrucción de la `xref` se quita además el `startxref` a lo
 ### Dibujo, comparado con PDFium
 
 Se dibuja la página 1 de cada archivo a 72 ppp con `readit render` y con PDFium
-(`pypdfium2`), quitándole a PDFium el texto, las imágenes y los sombreados, que
-ReadIT todavía no dibuja. Resultado del 2026-12-22: 1081 páginas comparadas; en
+(`pypdfium2`), quitándole a PDFium las imágenes y los sombreados, que ReadIT
+todavía no dibuja.
+
+**Con texto (M4, 2026-12-22):** 1086 páginas comparadas; en 684 la diferencia
+media es de 1 o menos sobre 255, y en 847 de 3 o menos. Ningún cierre ni cuelgue,
+tampoco en las páginas 2 a 9; las páginas tardan 0,1 s o menos, salvo dos picos
+en la primera medida (2,9 y 0,3 s), y el mayor no se repitió. En las páginas
+revisadas a ojo, lo que queda es sobre todo el suavizado de las letras: PDFium
+las ajusta al píxel. En varias, ReadIT acierta donde PDFium cambia unas letras
+por otras (fuentes TrueType que no vienen en el archivo).
+
+**Sin texto (M2, 2026-12-22):** 1081 páginas comparadas; en
 901 la diferencia media es de 0,1 o menos sobre 255, y en 963 de 1 o menos.
 Ningún cierre ni cuelgue; la página más lenta tarda unas décimas de segundo.
 Casi todas las demás tienen algo pendiente que `readit` avisa que no dibuja. El
