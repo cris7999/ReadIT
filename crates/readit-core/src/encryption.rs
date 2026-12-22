@@ -702,6 +702,16 @@ mod tests {
     }
 
     #[test]
+    fn files_with_filters_have_keys_of_128_bits() {
+        let mut bytes = include_bytes!("../assets/test/aes_128.pdf").to_vec();
+        let length = b"/Length 128";
+        let at = bytes.windows(length.len()).position(|part| part == length);
+        // They need not say it.
+        bytes[at.expect("a length") + 1] = b'X';
+        assert!(Document::open(bytes, "abrir").is_ok());
+    }
+
+    #[test]
     fn a_stream_may_choose_not_to_be_encrypted() {
         let decryptor = Decryptor {
             key: Some(vec![1; 16]),

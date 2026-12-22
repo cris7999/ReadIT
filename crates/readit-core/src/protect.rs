@@ -311,7 +311,9 @@ fn compressed(mut dict: Dictionary, data: &[u8]) -> Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::{parse_indirect, parse_object};
     use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, update};
+    use crate::xref::{XrefEntry, load_xref};
 
     fn password(text: &str) -> Password {
         Password::new(text).expect("a good password")
@@ -424,6 +426,102 @@ mod tests {
             panic!("the last object is lost");
         };
         assert_eq!(last.get("Number"), Some(&Object::Integer(999)));
+    }
+
+    #[test]
+    fn an_object_keeps_its_generation() {
+        let mut bytes = pdf(&[CATALOG, PAGES, PAGE, "(four)"]);
+        let at = offset_of(&bytes, b"4 0 obj");
+        bytes[at + 2] = b'7';
+        // The row of the table for object 4.
+        let row = format!("{at:010} 00000 n").into_bytes();
+        let row = offset_of(&bytes, &row);
+        bytes[row + 15] = b'7';
+        let id = ObjectId::new(4, 7);
+        let four = Some(IndirectValue::Object(Object::String(PdfString::new(
+            "four",
+        ))));
+        let doc = open(bytes);
+        assert_eq!(doc.get(id), Ok(four.clone()));
+        let protected = doc.protected(&password("a")).expect("protected");
+        let doc = Document::open(protected, "a").expect("should open");
+        assert_eq!(doc.get(id), Ok(four));
+        assert_eq!(doc.get(ObjectId::new(4, 0)), Ok(None));
+    }
+
+    /// Reading repairs a wrong table, so it would hide one written wrong.
+    #[test]
+    fn the_table_needs_no_repair() {
+        for (name, bytes) in examples() {
+            let doc = open(bytes);
+            let protected = doc.protected(&password("a")).expect("protected");
+            let xref = load_xref(&protected).expect("a good table");
+            for id in doc.object_ids() {
+                let is_table = matches!(doc.get(id), Ok(Some(IndirectValue::Stream(stream)))
+                    if stream.dict.has_type("XRef") || stream.dict.has_type("ObjStm"));
+                assert_eq!(xref.get(id.number).is_none(), is_table, "{name}: {id:?}");
+            }
+            for id in xref.ids() {
+                let stream = match xref.get(id.number) {
+                    Some(XrefEntry::Compressed { stream, .. }) => stream,
+                    _ => id.number,
+                };
+                let Some(XrefEntry::InUse { offset, .. }) = xref.get(stream) else {
+                    panic!("{name}: {id:?} is nowhere");
+                };
+                let (found, _) = parse_indirect(&protected, offset).expect("an object");
+                assert_eq!(found.number, stream, "{name}");
+            }
+        }
+        // Numbers in a row are written as one run.
+        let (_, bytes) = examples().remove(0);
+        let protected = open(bytes).protected(&password("a")).expect("protected");
+        let xref = load_xref(&protected).expect("a good table");
+        let runs = parse_object(b"[1 9]").expect("two numbers");
+        assert_eq!(xref.trailer().get("Index"), Some(&runs));
+    }
+
+    #[test]
+    fn nothing_secret_is_repeated() {
+        let (_, bytes) = examples().remove(0);
+        let doc = open(bytes);
+        let protected = || doc.protected(&password("a")).expect("protected");
+        let (one, two) = (protected(), protected());
+        let encryption = |bytes: &[u8]| {
+            let Some(Object::Reference(id)) = load_xref(bytes)
+                .expect("a table")
+                .trailer()
+                .get("Encrypt")
+                .cloned()
+            else {
+                panic!("it is not encrypted");
+            };
+            let at = offset_of(bytes, format!("{} 0 obj", id.number).as_bytes());
+            let Ok((_, IndirectValue::Object(Object::Dictionary(dict)))) =
+                parse_indirect(bytes, at)
+            else {
+                panic!("how it is encrypted is not there");
+            };
+            dict
+        };
+        let (first, second) = (encryption(&one), encryption(&two));
+        for key in ["U", "UE", "O", "OE", "Perms"] {
+            assert_ne!(first.get(key), second.get(key), "{key}");
+        }
+        assert_ne!(first.get("UE"), first.get("OE"));
+        assert_eq!(first.get("P"), Some(&Object::Integer(-4)));
+        let id = |bytes: &[u8]| match load_xref(bytes).expect("a table").trailer().get("ID") {
+            Some(Object::Array(parts)) => parts.clone(),
+            other => panic!("{other:?} is not an identifier"),
+        };
+        // The first part is for the document, and the second for this copy.
+        assert_eq!(id(&one)[0], Object::String(PdfString::new("one")));
+        assert_eq!(id(&one)[0], id(&two)[0]);
+        assert_ne!(id(&one)[1], id(&two)[1]);
+        // Two things that are the same do not look the same.
+        let encryptor = Encryptor::new(&password("a")).expect("random bytes");
+        let seal = || encryptor.object(Object::String(PdfString::new("same")));
+        assert_ne!(seal(), seal());
     }
 
     #[test]
