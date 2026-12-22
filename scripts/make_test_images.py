@@ -51,6 +51,6 @@ save("rgb.jpg", halves("RGB", (200, 50, 30), (30, 60, 200)), quality=95, subsamp
 save("cmyk.jpg", halves("CMYK", (200, 50, 30, 0), (30, 60, 200, 100)), quality=95)
 save("rgb.jp2", halves("RGB", (200, 50, 30), (30, 60, 200)), irreversible=False)
 save("rgba.jp2", halves("RGBA", (200, 50, 30, 255), (30, 60, 200, 51)), irreversible=False)
-black_left = halves("1", 0, 1)
+black_left = halves("1", 0, 255)
 (OUT / "halves.fax").write_bytes(fax(black_left))
 (OUT / "halves.jb2").write_bytes(jbig2(fax(black_left)))

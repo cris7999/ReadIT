@@ -12,9 +12,13 @@ workspace = true
 
 [dependencies]
 readit-core = { path = "../readit-core" }
+hayro-ccitt.workspace = true
 hayro-cmap.workspace = true
+hayro-jbig2.workspace = true
+hayro-jpeg2000.workspace = true
 skrifa.workspace = true
 vello_cpu.workspace = true
+zune-jpeg.workspace = true
 
 [dev-dependencies]
 readit-core = { path = "../readit-core", features = ["test-pdf"] }
