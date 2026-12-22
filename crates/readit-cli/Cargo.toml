@@ -16,6 +16,8 @@ workspace = true
 
 [dependencies]
 readit-core = { path = "../readit-core" }
+readit-render = { path = "../readit-render" }
+png.workspace = true
 
 [dev-dependencies]
 readit-core = { path = "../readit-core", features = ["test-pdf"] }

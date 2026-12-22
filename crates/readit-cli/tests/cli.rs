@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use readit_core::test_pdf::pdf;
+use readit_core::test_pdf::{pdf, pdf_with_trailer};
 
 fn readit(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_readit"))
@@ -46,6 +46,12 @@ fn wrong_arguments_print_the_usage_and_exit_2() {
         &["info"],
         &["info", "a", "b"],
         &["frobnicate", "a.pdf"],
+        &["render", "a.pdf", "1"],
+        &["render", "a.pdf", "0", "a.png"],
+        &["render", "a.pdf", "one", "a.png"],
+        &["render", "a.pdf", "1", "a.png", "0"],
+        &["render", "a.pdf", "1", "a.png", "inf"],
+        &["render", "a.pdf", "1", "a.png", "72", "more"],
     ] {
         let output = readit(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -135,4 +141,90 @@ fn a_report_that_cannot_be_written_exits_1() {
         "{}",
         text(&output.stderr)
     );
+}
+
+/// One page of 72 × 36 points with `content`, plus `trailer` entries.
+fn drawing(content: &str, trailer: &str) -> Vec<u8> {
+    let content = format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /MediaBox [0 0 72 36] /Contents 4 0 R >>",
+        &content,
+    ];
+    pdf_with_trailer(&objects, trailer)
+}
+
+/// Runs `readit render` on `pdf`; gives its output and the PNG, if any.
+fn render(name: &str, pdf: &[u8], page: &str, dpi: &[&str]) -> (Output, Option<Vec<u8>>) {
+    let input = temp_file(&format!("{name}.pdf"), pdf);
+    let image = input.with_extension("png");
+    let paths = [&input, &image].map(|path| path.to_str().expect("UTF-8 temp path"));
+    let output = readit(&[&["render", paths[0], page, paths[1]], dpi].concat());
+    let png = std::fs::read(&image).ok();
+    std::fs::remove_file(&input).expect("temp file should be removable");
+    if png.is_some() {
+        std::fs::remove_file(&image).expect("temp file should be removable");
+    }
+    (output, png)
+}
+
+#[test]
+fn render_writes_a_page_as_png() {
+    let pdf = drawing("1 0 0 rg 0 0 36 36 re f", "");
+    for (dpi, width, height) in [(&[][..], 150, 75), (&["72"], 72, 36), (&["36"], 36, 18)] {
+        let (output, image) = render("red", &pdf, "1", dpi);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stderr), "");
+        let image = image.expect("a PNG");
+        let mut reader = png::Decoder::new(std::io::Cursor::new(image))
+            .read_info()
+            .expect("valid PNG");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("small")];
+        let info = reader.next_frame(&mut pixels).expect("valid PNG");
+        assert_eq!((info.width, info.height), (width, height));
+        let row = &pixels[..info.line_size];
+        assert_eq!(row[..4], [255, 0, 0, 255]);
+        assert_eq!(row[row.len() - 4..], [255; 4]);
+    }
+}
+
+#[test]
+fn render_tells_what_it_did_not_draw() {
+    let pdf = drawing("BT (a) Tj ET /S sh", "");
+    let (output, image) = render("partial", &pdf, "1", &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(image.is_some());
+    let message = text(&output.stderr);
+    assert!(
+        message.contains("not drawn yet: text, shadings"),
+        "{message}"
+    );
+}
+
+#[test]
+fn render_says_why_it_cannot() {
+    let plain = drawing("", "");
+    let encrypted = drawing("", "/Encrypt << /Filter /Standard >>");
+    let cases = [
+        ("two", &plain, "2", "150", "has no page 2"),
+        ("huge", &plain, "1", "1000000", "too large"),
+        ("encrypted", &encrypted, "1", "150", "is encrypted"),
+    ];
+    for (name, pdf, page, dpi, reason) in cases {
+        let (output, image) = render(name, pdf, page, &[dpi]);
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(image, None);
+        let message = text(&output.stderr);
+        assert!(message.contains(reason), "{message}");
+    }
+    let input = temp_file("unwritable.pdf", &plain);
+    let path = input.to_str().expect("UTF-8 temp path");
+    let output = readit(&["render", path, "1", "/definitely/not/here.png"]);
+    std::fs::remove_file(&input).expect("temp file should be removable");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("cannot write"));
 }
