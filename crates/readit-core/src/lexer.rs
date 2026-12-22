@@ -62,7 +62,24 @@ fn number<'a>(word: &[u8]) -> Option<Token<'a>> {
     let text = std::str::from_utf8(word).ok()?;
     match text.parse::<i64>() {
         Ok(i) => Some(Token::Integer(i)),
-        Err(_) => text.parse::<f64>().ok().map(Token::Real),
+        Err(_) => Some(Token::Real(
+            text.parse().unwrap_or_else(|_| broken_number(text)),
+        )),
+    }
+}
+
+/// A number written wrong: as other readers do, only the first sign and what
+/// follows up to another sign or dot count, and nothing is 0.
+fn broken_number(text: &str) -> f64 {
+    let digits = text.trim_start_matches(['+', '-']);
+    let is_negative = text[..text.len() - digits.len()].contains('-');
+    let whole = digits.split(['+', '-']).next().unwrap_or_default();
+    let end = whole.match_indices('.').nth(1).map(|(second, _)| second);
+    let value = whole[..end.unwrap_or(whole.len())].parse().unwrap_or(0.0);
+    if is_negative && value != 0.0 {
+        -value
+    } else {
+        value
     }
 }
 
@@ -286,6 +303,23 @@ mod tests {
         std::iter::from_fn(|| lexer.next_token().ok().flatten())
             .take(limit)
             .collect()
+    }
+
+    #[test]
+    fn broken_numbers_are_read_up_to_where_they_break() {
+        let cases = [
+            ("-", 0.0),
+            (".", 0.0),
+            ("--5", -5.0),
+            ("+-5.5", -5.5),
+            ("12-34", 12.0),
+            ("-1.5.7", -1.5),
+        ];
+        for (text, expected) in cases {
+            let token = number(text.as_bytes());
+            assert_eq!(token, Some(Token::Real(expected)), "{text}");
+        }
+        assert_eq!(number(b"5a"), None);
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub(crate) fn substitute(name: &str, flags: i64) -> Option<Substitute> {
     let (family, is_exact) = family(&name, flags);
     let name = name.to_ascii_lowercase();
     let says = |words: &[&str]| words.iter().any(|word| name.contains(word));
-    let bold = flags & FORCE_BOLD != 0 || says(&["bold", "black", "heavy"]);
+    let bold = flags & FORCE_BOLD != 0 || says(&["bold", "black", "heavy", "demi"]);
     let italic = flags & ITALIC != 0 || says(&["italic", "oblique"]);
     let symbols = match name.as_str() {
         name if name.starts_with("symbol") => Some(Base::Symbol),

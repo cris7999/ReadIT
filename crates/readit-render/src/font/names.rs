@@ -6,7 +6,9 @@ use std::sync::LazyLock;
 
 use readit_core::document::Document;
 use readit_core::object::Object;
+use skrifa::raw::tables::post::DEFAULT_GLYPH_NAMES;
 
+use super::program::GlyphId;
 use crate::dict::entry;
 
 /// The names of the codes, by the number of [`Base`].
@@ -59,6 +61,29 @@ pub(crate) fn character(name: &str) -> Option<char> {
         hexadecimal_char(digits.get(..4.max(digits.len().min(6)))?)
             .or_else(|| hexadecimal_char(digits.get(..4)?))
     })
+}
+
+/// The name of the glyph number `glyph` in Arial and most of the fonts made
+/// for Windows, whose first glyphs always go in the same order.
+pub(crate) fn usual_name(glyph: u32) -> Option<&'static str> {
+    let names = DEFAULT_GLYPH_NAMES.get(usize::try_from(glyph).ok()?);
+    names.copied()
+}
+
+/// The glyph called `name` by the same order.
+pub(crate) fn usual_glyph(name: &str) -> Option<GlyphId> {
+    let index = DEFAULT_GLYPH_NAMES
+        .iter()
+        .position(|known| *known == name)?;
+    Some(GlyphId(u32::try_from(index).ok()?))
+}
+
+/// The glyph of a name that is only its number, such as `g12`.
+pub(crate) fn numbered_glyph(name: &str) -> Option<GlyphId> {
+    let number = ["glyph", "gid", "cid", "g"]
+        .into_iter()
+        .find_map(|start| name.strip_prefix(start))?;
+    number.parse().ok().map(GlyphId)
 }
 
 pub(crate) fn mac_code(name: &str) -> Option<u8> {

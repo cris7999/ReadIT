@@ -19,6 +19,13 @@ def ttf(name,cmap,symbol=False):
     fb.font["head"].created=fb.font["head"].modified=0; fb.font.recalcTimestamp=False
     fb.save(f"{out}/{name}.ttf")
 ttf("unicode",{0x41:"A",0x42:"B"}); ttf("symbol",{0xF041:"B",0xF042:"A"},True)
+# A font without names or numbers, with A and B where Arial has them.
+order=[".notdef"]+[f"g{i}" for i in range(1,36)]+["A","B"]
+fb=FontBuilder(1000,isTTF=True); fb.setupGlyphOrder(order)
+fb.setupGlyf({g:draw(TTGlyphPen(None),shapes[g]).glyph() if g in shapes else TTGlyphPen(None).glyph() for g in order})
+fb.setupHorizontalMetrics({g:(adv.get(g,0),0) for g in order}); fb.setupHorizontalHeader(ascent=800,descent=-200); fb.setupPost(keepGlyphNames=False)
+fb.font["head"].created=fb.font["head"].modified=0; fb.font.recalcTimestamp=False
+fb.save(f"{out}/bare.ttf")
 fb=FontBuilder(1000,isTTF=False); fb.setupGlyphOrder(list(shapes)); fb.setupCharacterMap({0x41:"A"})
 cs={g:draw(T2CharStringPen(adv[g],None),p).getCharString() for g,p in shapes.items()}
 fb.setupCFF("Test",{"FullName":"Test"},cs,{}); tables(fb)

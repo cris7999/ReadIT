@@ -5,13 +5,17 @@ use std::collections::BTreeMap;
 
 use hayro_cmap::{BfString, CMap, CMapName, CidFamily, WritingMode, load_embedded};
 use readit_core::document::Document;
-use readit_core::object::{Dictionary, Object};
+use readit_core::object::{Dictionary, Name, Object};
 
 use super::Letter;
+use super::names::usual_name;
 use super::program::{FontProgram, GlyphId};
 use super::simple::stretch;
 use crate::dict::{entry, number, number_array, sub_dictionary};
 use crate::geometry::Point;
+
+/// How many ranges of widths to try for a CID: some files overlap a few.
+const MAX_OVERLAP: usize = 16;
 
 pub(crate) struct CompositeFont {
     cmap: CMap,
@@ -31,10 +35,18 @@ enum Glyphs {
     /// `/CIDToGIDMap`: two bytes for each CID.
     Mapped(Vec<u8>),
     /// The font is another one: by character.
-    Characters {
-        by_code: Option<Box<CMap>>,
-        by_cid: Option<Box<CMap>>,
-    },
+    Characters(Box<Characters>),
+}
+
+/// What is known of the characters of a font.
+struct Characters {
+    /// `/ToUnicode`.
+    by_code: Option<CMap>,
+    by_cid: Option<CMap>,
+    /// The codes are the characters.
+    are_codes: bool,
+    /// The CIDs are the glyphs of a TrueType font.
+    are_glyphs: bool,
 }
 
 /// The space from one letter to the next one below, and from the origin of a
@@ -59,10 +71,7 @@ impl CompositeFont {
         let glyphs = if embedded {
             Glyphs::read(doc, descendant, program)
         } else {
-            Glyphs::Characters {
-                by_code: read_cmap(doc, dict, "ToUnicode").map(Box::new),
-                by_cid: characters(doc, descendant).map(Box::new),
-            }
+            Glyphs::Characters(Box::new(Characters::read(doc, dict, descendant)))
         };
         Some(Self {
             cmap,
@@ -87,7 +96,7 @@ impl CompositeFont {
             Some(vertical) => vertical.get(cid, width),
             None => (width, Point::new(0.0, 0.0)),
         };
-        let replaced = matches!(self.glyphs, Glyphs::Characters { .. });
+        let replaced = matches!(self.glyphs, Glyphs::Characters(_));
         let own = glyph
             .filter(|_| replaced)
             .map(|glyph| program.advance(glyph));
@@ -151,7 +160,7 @@ fn named_cmap(name: CMapName<'_>) -> Option<CMap> {
 }
 
 /// The characters of the CIDs, if they are of one of Adobe's collections.
-fn characters(doc: &Document, descendant: &Dictionary) -> Option<CMap> {
+fn collection(doc: &Document, descendant: &Dictionary) -> Option<CMap> {
     let info = sub_dictionary(doc, descendant, "CIDSystemInfo");
     let text = |key| match entry(doc, &info, key) {
         Object::String(text) => text.as_bytes().to_vec(),
@@ -183,14 +192,35 @@ impl Glyphs {
                 let glyph = map.get(start..)?.first_chunk()?;
                 Some(GlyphId(u16::from_be_bytes(*glyph).into()))
             }
-            Glyphs::Characters { by_code, by_cid } => {
-                let find = |map: &Option<Box<CMap>>, code| map.as_ref()?.lookup_bf_string(code);
-                let character = match find(by_code, code).or_else(|| find(by_cid, cid))? {
-                    BfString::Char(character) => character,
-                    BfString::String(text) => text.chars().next()?,
-                };
-                program.by_char(character)
-            }
+            Glyphs::Characters(characters) => match characters.get(code, cid) {
+                Some(character) => program.by_char(character),
+                None if characters.are_glyphs => program.by_name(usual_name(cid)?),
+                None => None,
+            },
+        }
+    }
+}
+
+impl Characters {
+    fn read(doc: &Document, dict: &Dictionary, descendant: &Dictionary) -> Self {
+        let by_cid = collection(doc, descendant);
+        let is_name = |dict, key, name: &str| matches!(entry(doc, dict, key), Object::Name(found) if found == Name::from(name));
+        Self {
+            by_code: read_cmap(doc, dict, "ToUnicode"),
+            are_codes: is_name(dict, "ToUnicode", "Identity-H"),
+            are_glyphs: by_cid.is_none() && is_name(descendant, "Subtype", "CIDFontType2"),
+            by_cid,
+        }
+    }
+
+    fn get(&self, code: u32, cid: u32) -> Option<char> {
+        if self.are_codes {
+            return char::from_u32(code);
+        }
+        let find = |map: &Option<CMap>, code| map.as_ref()?.lookup_bf_string(code);
+        match find(&self.by_code, code).or_else(|| find(&self.by_cid, cid))? {
+            BfString::Char(character) => Some(character),
+            BfString::String(text) => text.chars().next(),
         }
     }
 }
@@ -249,11 +279,12 @@ impl<const N: usize> Metrics<N> {
     }
 
     fn get(&self, cid: u32) -> Option<[f64; N]> {
-        let (first, range) = self.ranges.range(..=cid).next_back()?;
-        match range {
+        let find = |(first, range): (&u32, &Range<N>)| match range {
             Range::Each(values) => values.get(usize::try_from(cid - first).ok()?).copied(),
             Range::Alike(last, values) => (cid <= *last).then_some(*values),
-        }
+        };
+        let before = self.ranges.range(..=cid).rev();
+        before.take(MAX_OVERLAP).find_map(find)
     }
 }
 

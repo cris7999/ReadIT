@@ -33,6 +33,8 @@ pub(crate) enum CharTable {
 pub(crate) trait FontProgram {
     /// Whether glyphs are found by number before than by name.
     fn is_truetype(&self) -> bool;
+    /// Whether a TrueType font says nothing of what its glyphs are.
+    fn is_bare(&self) -> bool;
     /// Whether glyphs are called by character identifier.
     fn has_cids(&self) -> bool;
     fn by_name(&self, name: &str) -> Option<GlyphId>;
@@ -98,6 +100,10 @@ impl FontProgram for Skrifa {
         matches!(self.font.kind(), Kind::Sfnt(..)) && self.cff().is_none()
     }
 
+    fn is_bare(&self) -> bool {
+        self.is_truetype() && self.font.charmap().encodings().next().is_none()
+    }
+
     fn has_cids(&self) -> bool {
         self.font.is_cid_keyed()
     }
@@ -107,7 +113,8 @@ impl FontProgram for Skrifa {
     }
 
     fn by_cid(&self, cid: u32) -> Option<GlyphId> {
-        self.font.glyph_by_cid(cid).and_then(known)
+        let glyph = self.font.glyph_by_cid(cid)?;
+        Some(GlyphId(glyph.to_u32()))
     }
 
     fn by_table(&self, table: CharTable, code: u32) -> Option<GlyphId> {

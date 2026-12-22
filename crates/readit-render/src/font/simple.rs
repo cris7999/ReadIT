@@ -4,7 +4,7 @@ use readit_core::document::Document;
 use readit_core::object::{Dictionary, Object};
 
 use super::Letter;
-use super::names::{Base, Encoding, character, mac_code};
+use super::names::{Base, Encoding, character, mac_code, numbered_glyph, usual_glyph};
 use super::program::{CharTable, FontProgram, GlyphId};
 use super::standard::Substitute;
 use crate::dict::{entry, number, sub_dictionary};
@@ -103,7 +103,9 @@ fn truetype_glyph(
             .and_then(|character| program.by_table(CharTable::Unicode, character.into()))
             .or_else(|| program.by_table(CharTable::MacRoman, mac_code(name)?.into()))
             .or_else(|| program.by_name(name))
+            .or_else(|| usual_glyph(name).filter(|_| program.is_bare()))
     };
+    let by_number = || numbered_glyph(encoding.name_or_standard(code)?);
     let by_code = || {
         let symbol = |start| program.by_table(CharTable::Symbol, start + u32::from(code));
         SYMBOL_STARTS
@@ -113,18 +115,21 @@ fn truetype_glyph(
             .or_else(|| program.by_table(CharTable::Unicode, code.into()))
     };
     let is_latin = matches!(encoding.base, Some(Base::WinAnsi | Base::MacRoman));
-    if flags & NONSYMBOLIC != 0 || is_latin {
-        by_name().or_else(by_code)
+    if flags & NONSYMBOLIC != 0 {
+        by_name().or_else(by_number).or_else(by_code)
+    } else if is_latin {
+        by_name().or_else(by_code).or_else(by_number)
     } else {
-        by_code().or_else(by_name)
+        by_code().or_else(by_name).or_else(by_number)
     }
 }
 
-/// `/Widths`, in parts of the size of the text.
+/// `/Widths`.
 struct Widths {
     first: i64,
+    /// If there are none, the font knows better.
     widths: Vec<Object>,
-    missing: Option<f64>,
+    missing: f64,
 }
 
 impl Widths {
@@ -137,20 +142,22 @@ impl Widths {
             Object::Array(widths) => widths,
             _ => Vec::new(),
         };
-        // The font knows better than a file with no widths at all.
-        let missing = number(&entry(doc, descriptor, "MissingWidth"));
-        let missing = missing.filter(|_| !widths.is_empty());
+
         let resolve = |width: &Object| doc.resolve(width).unwrap_or(Object::Null);
         Self {
             first,
             widths: widths.iter().take(256).map(resolve).collect(),
-            missing,
+            missing: number(&entry(doc, descriptor, "MissingWidth")).unwrap_or(0.0),
         }
     }
 
+    /// In parts of the size of the text.
     fn get(&self, code: u8) -> Option<f64> {
+        if self.widths.is_empty() {
+            return None;
+        }
         let index = usize::try_from(i64::from(code).checked_sub(self.first)?).ok();
         let width = index.and_then(|index| number(self.widths.get(index)?));
-        Some(width.or(self.missing)? / 1000.0)
+        Some(width.unwrap_or(self.missing) / 1000.0)
     }
 }

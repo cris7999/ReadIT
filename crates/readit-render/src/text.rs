@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use readit_core::object::Object;
+use readit_core::object::{Object, ObjectId};
 
 use crate::dict::number;
 use crate::display_list::{FillRule, Item, Shape, Skipped};
@@ -253,6 +253,10 @@ impl Interpreter<'_> {
             return;
         };
         self.spend(text.len(), 0);
+        if self.state.text.mode.clip && !text.is_empty() && !self.is_hidden() {
+            // Even if no letter can be drawn: then everything is clipped.
+            self.text.clip.get_or_insert_default();
+        }
         match &*font {
             Font::Outlined(font) => self.show_outlined(font, text),
             Font::Drawn(font) => self.show_drawn(font, text, resources),
@@ -378,8 +382,10 @@ impl Interpreter<'_> {
 
     /// The operator `Tf`; without `entry`, the font does not exist.
     pub(crate) fn set_font(&mut self, entry: Option<&FontEntry>, size: f64) {
+        // No file has an object 0.
+        let missing = FontEntry::Shared(ObjectId::new(0, 0));
         self.state.text.size = size;
-        self.state.text.font = entry.and_then(|entry| self.font(entry));
+        self.state.text.font = self.font(entry.unwrap_or(&missing));
     }
 
     /// The font of `entry`, read only the first time.
@@ -418,6 +424,7 @@ mod tests {
     // as wide as the size and advances 0.6; B is a triangle and advances 0.7.
     const UNICODE: &[u8] = include_bytes!("../assets/test/unicode.ttf");
     const SYMBOL: &[u8] = include_bytes!("../assets/test/symbol.ttf");
+    const BARE: &[u8] = include_bytes!("../assets/test/bare.ttf");
     const NAMES: &[u8] = include_bytes!("../assets/test/names.cff");
     const CID: &[u8] = include_bytes!("../assets/test/cid.cff");
 
@@ -597,7 +604,16 @@ mod tests {
                 "unclip".into()
             ]
         );
-        // The width of the line does not grow with the size of the letter.
+        // Without letters to clip with, nothing else is seen.
+        let list = show_letters("BT /F 10 Tf 7 Tr (zz) Tj ET");
+        assert_eq!(sketch(&list), ["clip ", "unclip"]);
+        let list = show_letters("BT /F 10 Tf 7 Tr () Tj ET");
+        assert_eq!(list.items, []);
+    }
+
+    #[test]
+    fn the_line_of_a_letter_does_not_grow_with_its_size() {
+        let list = show_letters("BT /F 10 Tf 1 Tr (A) Tj ET");
         let Item::Stroke { shape, .. } = &list.items[0] else {
             panic!("should be a stroke");
         };
@@ -620,6 +636,11 @@ mod tests {
             places(&list),
             ["A 0,200", "B 9,200", "A 13,200", "A 25,200"]
         );
+        // Without /MissingWidth, the codes out of the list have no width.
+        let font = "<< /Subtype /TrueType /FirstChar 66 /Widths [400] \
+            /FontDescriptor << /FontFile2 6 0 R >> >>";
+        let list = show(font, &others[..1], "BT /F 10 Tf (AB) Tj ET");
+        assert_eq!(places(&list), ["A 0,200", "B 0,200"]);
     }
 
     #[test]
@@ -646,6 +667,26 @@ mod tests {
         assert_eq!(shown(differences), ["B 0,200", "A 7,200"]);
     }
 
+    #[test]
+    fn a_font_without_names_or_numbers_has_the_usual_order() {
+        let shown = |encoding: &str| {
+            let font = format!(
+                "<< /Subtype /TrueType {encoding} \
+                 /FontDescriptor << /Flags 32 /FontFile2 6 0 R >> >>"
+            );
+            places(&show(&font, &[&file("", BARE)], "BT /F 10 Tf (AB) Tj ET"))
+        };
+        assert_eq!(shown("/Encoding /WinAnsiEncoding"), ["A 0,200", "B 6,200"]);
+        // Some names are the number of the glyph.
+        let differences = "/Encoding << /Differences [65 /g37 /glyph36] >>";
+        assert_eq!(shown(differences), ["B 0,200", "A 7,200"]);
+        // Not in a symbolic font that knows the code, where they mean nothing.
+        let font = "<< /Subtype /TrueType /FontDescriptor << /Flags 4 /FontFile2 6 0 R >> \
+            /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /g1] >> >>";
+        let list = show(font, &[&file("", SYMBOL)], "BT /F 10 Tf (A) Tj ET");
+        assert_eq!(places(&list), ["B 0,200"]);
+    }
+
     fn composite(entries: &str, descendant: &str, others: &[&str], content: &str) -> DisplayList {
         let font = format!("<< /Subtype /Type0 {entries} /DescendantFonts [6 0 R] >>");
         let mut objects = vec![descendant];
@@ -667,6 +708,20 @@ mod tests {
         // 7 is not in the font: it takes its place and draws nothing.
         let expected = ["A 0,200", "B 3,200", "A 7,200", "A 18,200"];
         assert_eq!(places(&list), expected);
+        // 0 is what the font draws for what it does not have.
+        let content = "BT /F 10 Tf <0000> Tj ET";
+        let list = composite("/Encoding /Identity-H", descendant, &[&program], content);
+        assert_eq!(list.items.len(), 1);
+    }
+
+    #[test]
+    fn widths_may_overlap() {
+        let descendant = "<< /Subtype /CIDFontType0 /W [6 [100] 0 8 700 7 [100]] \
+            /FontDescriptor << /FontFile3 7 0 R >> >>";
+        let program = file("/Subtype /CIDFontType0C", CID);
+        let content = "BT /F 10 Tf <0005000800090005> Tj ET";
+        let list = composite("/Encoding /Identity-H", descendant, &[&program], content);
+        assert_eq!(places(&list), ["A 0,200", "B 14,200", "A 24,200"]);
     }
 
     #[test]
@@ -785,6 +840,7 @@ mod tests {
             ("/BaseFont /Mono", 1, "Courier"),
             ("/BaseFont /Other", 32 + 64, "Helvetica-Oblique"),
             ("/BaseFont /Heavy", 1 << 18, "Helvetica-Bold"),
+            ("/BaseFont /Lucida-Demi", 32, "Helvetica-Bold"),
             ("", 32, "Helvetica"),
         ];
         for (name, flags, similar) in cases {
@@ -846,6 +902,25 @@ mod tests {
     }
 
     #[test]
+    fn the_identifiers_of_a_missing_truetype_font_may_be_known() {
+        let shape = |entries: &str, code: &str| {
+            let descendant = "<< /Subtype /CIDFontType2 /BaseFont /Arial \
+                /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) >> >>";
+            let content = format!("BT /F 10 Tf <{code}> Tj ET");
+            let entries = format!("/Encoding /Identity-H {entries}");
+            let list = composite(&entries, descendant, &[], &content);
+            let [Item::Glyph { shape, .. }] = &list.items[..] else {
+                panic!("should draw one letter: {entries}");
+            };
+            shape.path.clone()
+        };
+        // A is the glyph 36 of Arial, and of most fonts made for Windows.
+        let by_character = shape("/ToUnicode /Identity-H", "0041");
+        assert_eq!(shape("", "0024"), by_character);
+        assert_ne!(shape("", "0025"), by_character);
+    }
+
+    #[test]
     fn a_predefined_encoding_gives_the_identifiers() {
         let descendant = "<< /Subtype /CIDFontType0 /BaseFont /Ryumin /W [34 34 500] \
             /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>";
@@ -901,18 +976,21 @@ mod tests {
 
     #[test]
     fn text_without_a_usable_font_is_noted_as_missing() {
-        let missing = draw_page("", "BT /F 10 Tf (A) Tj ET (A) Tj", &[]);
+        let missing = draw_page("", "BT (A) Tj ET", &[]);
         assert_eq!(missing.items, []);
         assert!(missing.skipped.contains(&Skipped::Text));
-        for font in [
-            "<< /Subtype /Type0 >>",
-            "<< /Subtype /Type3 >>",
-            "null",
-            "7",
-        ] {
+        for font in ["<< /Subtype /Type0 >>", "<< /Subtype /Type3 >>"] {
             let list = show(font, &[], "BT /F 10 Tf (A) Tj ET");
             assert_eq!(list.items, [], "{font}");
             assert!(list.skipped.contains(&Skipped::Text), "{font}");
+        }
+        // A font that does not exist is one of which nothing is known.
+        let list = draw_page("", "BT /F 10 Tf (A) Tj ET", &[]);
+        assert_eq!(list.items.len(), 1);
+        assert!(list.skipped.contains(&Skipped::Fonts));
+        for font in ["null", "7"] {
+            let list = show(font, &[], "BT /F 10 Tf (A) Tj ET");
+            assert_eq!(list.items.len(), 1);
         }
         // A broken file counts as a missing one.
         let font = "<< /Subtype /TrueType /FontDescriptor << /FontFile2 6 0 R >> >>";

@@ -61,10 +61,12 @@ pub(crate) struct Letter {
 }
 
 impl Font {
-    /// `None` if the font is too broken to show anything.
+    /// `None` if the font is too broken to show anything. Of an `object` that
+    /// is not a font, nothing is known, and a similar font has to do.
     pub(crate) fn read(doc: &Document, layers: &Layers, object: &Object) -> Option<Self> {
-        let Ok(Object::Dictionary(dict)) = doc.resolve(object) else {
-            return None;
+        let dict = match doc.resolve(object) {
+            Ok(Object::Dictionary(dict)) => dict,
+            _ => Dictionary::new(),
         };
         match entry(doc, &dict, "Subtype") {
             Object::Name(kind) if kind.as_bytes() == b"Type3" => {
