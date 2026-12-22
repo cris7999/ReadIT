@@ -27,6 +27,17 @@ md-5 = "0.11.0"
 sha2 = "0.11.3"
 # Random bytes of the system, for the keys.
 getrandom = "0.4.4"
+# Certificates and signatures, also by RustCrypto. p12-keystore reads the
+# files where people keep their certificate, and cryptoki talks to the
+# program of a smart card, which is the only foreign code that is loaded.
+cms = "0.3.0-rc.2"
+cryptoki = "0.12.1"
+der = { version = "0.8.3", features = ["alloc", "oid"] }
+p12-keystore = "0.4.3"
+p256 = "0.14.0"
+p384 = "0.14.0"
+rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15", "std"] }
+x509-cert = "0.3.2"
 # Decode the formats of images; all forbid unsafe code. zune-jpeg does so
 # without its default features, which only save 4 ms in a scanned page.
 hayro-ccitt = "0.6.0"
