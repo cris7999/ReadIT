@@ -249,10 +249,11 @@ fn field_widths(dict: &Dictionary) -> Option<[usize; 3]> {
 /// `/Index` as (first object, count) pairs, or `[0 /Size]` without it.
 fn subsections(dict: &Dictionary) -> Option<Vec<(u32, usize)>> {
     let numbers = index_numbers(dict)?;
-    if numbers.len() % 2 != 0 {
+    let (pairs, rest) = numbers.as_chunks();
+    if !rest.is_empty() {
         return None;
     }
-    numbers.chunks_exact(2).map(subsection).collect()
+    pairs.iter().map(subsection).collect()
 }
 
 /// The integers of `/Index`, or `0 /Size` when it is missing.
@@ -271,7 +272,7 @@ fn index_numbers(dict: &Dictionary) -> Option<Vec<i64>> {
 }
 
 /// One `first count` pair, whose objects must all have `u32` numbers.
-fn subsection(pair: &[i64]) -> Option<(u32, usize)> {
+fn subsection(pair: &[i64; 2]) -> Option<(u32, usize)> {
     let first = u32::try_from(pair[0]).ok()?;
     let count = u32::try_from(pair[1]).ok()?;
     first.checked_add(count)?;

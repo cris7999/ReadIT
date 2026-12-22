@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cris7999/ReadIT"
 
@@ -19,3 +19,7 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Pure Rust, no unsafe: inflates FlateDecode streams.
 miniz_oxide = "0.9.1"
+# Writes PNG files; forbids unsafe code.
+png = "0.18.1"
+# Draws paths on the CPU with several threads; forbids unsafe code.
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
