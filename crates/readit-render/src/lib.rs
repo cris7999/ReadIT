@@ -6,12 +6,14 @@
 mod color;
 mod dict;
 pub mod display_list;
+mod font;
 pub mod geometry;
 mod interpreter;
 mod layers;
 pub mod rasterizer;
 mod resources;
 mod state;
+mod text;
 pub mod vello;
 
 pub use interpreter::{display_list, page_size};

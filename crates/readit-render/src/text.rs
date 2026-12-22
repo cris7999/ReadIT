@@ -1,0 +1,931 @@
+//! Text: the operators that place and show it (ISO 32000-2 §9).
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use readit_core::object::Object;
+
+use crate::dict::number;
+use crate::display_list::{FillRule, Item, Shape, Skipped};
+use crate::font::{DrawnFont, Font, Letter, OutlinedFont};
+use crate::geometry::{Matrix, Path};
+use crate::interpreter::{Interpreter, last_numbers};
+use crate::resources::{FontEntry, Resources};
+use crate::state::Side;
+
+/// What reading a font costs apart from its file.
+const FONT_WORK: usize = 64 << 10;
+
+/// The part of the graphics state about text (ISO 32000-2 §9.3).
+#[derive(Clone)]
+pub(crate) struct TextStyle {
+    font: Option<Rc<Font>>,
+    size: f64,
+    letter_space: f64,
+    word_space: f64,
+    /// How much wider to show the text.
+    stretch: f64,
+    leading: f64,
+    rise: f64,
+    mode: Mode,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font: None,
+            size: 0.0,
+            letter_space: 0.0,
+            word_space: 0.0,
+            stretch: 1.0,
+            leading: 0.0,
+            rise: 0.0,
+            mode: Mode::MODES[0],
+        }
+    }
+}
+
+/// How letters are painted.
+#[derive(Clone, Copy)]
+struct Mode {
+    fill: bool,
+    stroke: bool,
+    clip: bool,
+}
+
+impl Mode {
+    /// By their number in a file.
+    const MODES: [Mode; 8] = [
+        Mode::new(true, false, false),
+        Mode::new(false, true, false),
+        Mode::new(true, true, false),
+        Mode::new(false, false, false),
+        Mode::new(true, false, true),
+        Mode::new(false, true, true),
+        Mode::new(true, true, true),
+        Mode::new(false, false, true),
+    ];
+
+    const fn new(fill: bool, stroke: bool, clip: bool) -> Self {
+        Self { fill, stroke, clip }
+    }
+}
+
+/// What lasts from `BT` to `ET`.
+pub(crate) struct TextObject {
+    /// Where the next letter goes.
+    matrix: Matrix,
+    /// Where the line starts.
+    line: Matrix,
+    /// The letters to clip with, on the page.
+    clip: Option<Path>,
+}
+
+impl Default for TextObject {
+    fn default() -> Self {
+        Self {
+            matrix: Matrix::IDENTITY,
+            line: Matrix::IDENTITY,
+            clip: None,
+        }
+    }
+}
+
+impl TextObject {
+    fn start_line(&mut self, matrix: Matrix) {
+        if matrix.is_finite() {
+            self.line = matrix;
+            self.matrix = matrix;
+        }
+    }
+
+    fn next_line(&mut self, x: f64, y: f64) {
+        self.start_line(translation(x, y).then(&self.line));
+    }
+
+    fn advance(&mut self, x: f64, y: f64) {
+        let matrix = translation(x, y).then(&self.matrix);
+        if matrix.is_finite() {
+            self.matrix = matrix;
+        }
+    }
+}
+
+fn translation(x: f64, y: f64) -> Matrix {
+    Matrix([1.0, 0.0, 0.0, 1.0, x, y])
+}
+
+impl Interpreter<'_> {
+    pub(crate) fn text_operator(
+        &mut self,
+        operator: &[u8],
+        operands: &[Object],
+        resources: &Resources,
+    ) -> bool {
+        self.text_style_operator(operator, operands)
+            || self.text_place_operator(operator, operands)
+            || self.text_showing_operator(operator, operands, resources)
+    }
+
+    fn text_style_operator(&mut self, operator: &[u8], operands: &[Object]) -> bool {
+        let style = &mut self.state.text;
+        let value = match operator {
+            b"Tc" => &mut style.letter_space,
+            b"Tw" => &mut style.word_space,
+            b"TL" => &mut style.leading,
+            b"Ts" => &mut style.rise,
+            b"Tz" => &mut style.stretch,
+            b"Tr" => {
+                let mode = operands.last().and_then(number);
+                if let Some(mode) = mode.and_then(|mode| Mode::MODES.get(mode as usize)) {
+                    style.mode = *mode;
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(new) = operands.last().and_then(number) {
+            // The only one in hundredths.
+            *value = if operator == b"Tz" { new / 100.0 } else { new };
+        }
+        true
+    }
+
+    fn text_place_operator(&mut self, operator: &[u8], operands: &[Object]) -> bool {
+        match operator {
+            b"BT" => self.text = TextObject::default(),
+            b"ET" => self.end_text(),
+            // At the start of a letter that is only a shape.
+            b"d1" => self.keeps_color = true,
+            b"Td" | b"TD" => {
+                if let Some([x, y]) = last_numbers(operands) {
+                    if operator == b"TD" {
+                        self.state.text.leading = -y;
+                    }
+                    self.text.next_line(x, y);
+                }
+            }
+            b"Tm" => {
+                if let Some(matrix) = last_numbers(operands) {
+                    self.text.start_line(Matrix(matrix));
+                }
+            }
+            b"T*" => self.next_line(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn next_line(&mut self) {
+        self.text.next_line(0.0, -self.state.text.leading);
+    }
+
+    fn end_text(&mut self) {
+        if let Some(path) = self.text.clip.take() {
+            let shape = Shape {
+                path: Arc::new(path),
+                transform: Matrix::IDENTITY,
+            };
+            self.clip(shape, FillRule::NonZero);
+        }
+    }
+
+    fn text_showing_operator(
+        &mut self,
+        operator: &[u8],
+        operands: &[Object],
+        resources: &Resources,
+    ) -> bool {
+        match operator {
+            b"Tj" | b"TJ" => {}
+            b"'" => self.next_line(),
+            b"\"" => {
+                if let [.., word, letter, _] = operands {
+                    let style = &mut self.state.text;
+                    style.word_space = number(word).unwrap_or(style.word_space);
+                    style.letter_space = number(letter).unwrap_or(style.letter_space);
+                }
+                self.next_line();
+            }
+            _ => return false,
+        }
+        match operands.last() {
+            Some(Object::Array(parts)) => {
+                for part in parts {
+                    self.show_part(part, resources);
+                }
+            }
+            Some(part) => self.show_part(part, resources),
+            None => {}
+        }
+        true
+    }
+
+    /// Shows a string, or moves back by a number.
+    fn show_part(&mut self, part: &Object, resources: &Resources) {
+        if let Object::String(text) = part {
+            self.show(text.as_bytes(), resources);
+        } else if let Some(back) = number(part) {
+            let distance = -back / 1000.0 * self.state.text.size;
+            self.move_pen(distance);
+        }
+    }
+
+    /// Moves along the text, in the direction it is written.
+    fn move_pen(&mut self, distance: f64) {
+        let style = &self.state.text;
+        let is_vertical = match style.font.as_deref() {
+            Some(Font::Outlined(font)) => font.is_vertical(),
+            _ => false,
+        };
+        if is_vertical {
+            self.text.advance(0.0, distance);
+        } else {
+            self.text.advance(distance * style.stretch, 0.0);
+        }
+    }
+
+    fn show(&mut self, text: &[u8], resources: &Resources) {
+        let Some(font) = self.state.text.font.clone() else {
+            if !self.is_hidden() {
+                self.skipped.insert(Skipped::Text);
+            }
+            return;
+        };
+        self.spend(text.len(), 0);
+        match &*font {
+            Font::Outlined(font) => self.show_outlined(font, text),
+            Font::Drawn(font) => self.show_drawn(font, text, resources),
+        }
+    }
+
+    fn show_outlined(&mut self, font: &OutlinedFont, mut text: &[u8]) {
+        while !self.stopped
+            && let Some((letter, length)) = font.letter(text)
+        {
+            text = &text[length..];
+            if !self.is_hidden() {
+                self.draw_letter(font, &letter);
+            }
+            self.finish_letter(letter.advance, letter.is_space);
+        }
+    }
+
+    fn finish_letter(&mut self, advance: f64, is_space: bool) {
+        let style = &self.state.text;
+        let word_space = if is_space { style.word_space } else { 0.0 };
+        self.move_pen(advance * style.size + style.letter_space + word_space);
+    }
+
+    /// From text of size 1 to the coordinates in use.
+    fn letter_matrix(&self) -> Matrix {
+        let style = &self.state.text;
+        let size = Matrix([
+            style.size * style.stretch,
+            0.0,
+            0.0,
+            style.size,
+            0.0,
+            style.rise,
+        ]);
+        size.then(&self.text.matrix)
+    }
+
+    fn draw_letter(&mut self, font: &OutlinedFont, letter: &Letter) {
+        let Some(glyph) = letter.glyph else {
+            // Every font has the letters that its own file is meant to show.
+            if !font.is_exact && !letter.is_space {
+                self.skipped.insert(Skipped::Text);
+            }
+            return;
+        };
+        let path = font.outline(glyph);
+        if path.is_empty() {
+            return;
+        }
+        let stretch = letter.stretch;
+        let place = Matrix([
+            stretch,
+            0.0,
+            0.0,
+            1.0,
+            -letter.origin.x * stretch,
+            -letter.origin.y,
+        ]);
+        let place = place.then(&self.letter_matrix());
+        let transform = place.then(&self.state.matrix);
+        if !transform.is_finite() {
+            return;
+        }
+        if !font.is_exact {
+            self.skipped.insert(Skipped::Fonts);
+        }
+        self.spend(path.segments().len(), 0);
+        self.paint_letter(path, place, transform);
+    }
+
+    /// `place` takes the letter to the coordinates in use, and `transform`
+    /// to the page.
+    fn paint_letter(&mut self, path: Arc<Path>, place: Matrix, transform: Matrix) {
+        let mode = self.state.text.mode;
+        if mode.fill
+            && let Some(color) = self.visible_color(Side::Fill)
+        {
+            let path = path.clone();
+            self.push(Item::Glyph {
+                shape: Shape { path, transform },
+                color,
+            });
+        }
+        if mode.stroke {
+            self.spend(0, path.segments().len());
+            // The line has its width in the coordinates in use.
+            let mut placed = Path::default();
+            placed.append(&path, &place);
+            self.stroke(Shape {
+                path: Arc::new(placed),
+                transform: self.state.matrix,
+            });
+        }
+        if mode.clip {
+            self.spend(0, path.segments().len());
+            let clip = self.text.clip.get_or_insert_default();
+            clip.append(&path, &transform);
+        }
+    }
+
+    fn show_drawn(&mut self, font: &DrawnFont, text: &[u8], outer: &Resources) {
+        let resources = font.resources.as_ref().unwrap_or(outer);
+        let mode = self.state.text.mode;
+        for code in text {
+            if self.stopped {
+                return;
+            }
+            let is_visible = (mode.fill || mode.stroke) && !self.is_hidden();
+            if is_visible && let Some((id, content)) = font.content(self.doc, *code) {
+                self.nest(id, |inner| inner.draw_content(font, &content, resources));
+            }
+            self.finish_letter(font.advance(*code), *code == b' ');
+        }
+    }
+
+    fn draw_content(&mut self, font: &DrawnFont, content: &[u8], resources: &Resources) {
+        self.save();
+        self.concatenate(font.matrix.then(&self.letter_matrix()));
+        self.run(content, resources);
+        self.restore();
+    }
+
+    /// The operator `Tf`; without `entry`, the font does not exist.
+    pub(crate) fn set_font(&mut self, entry: Option<&FontEntry>, size: f64) {
+        self.state.text.size = size;
+        self.state.text.font = entry.and_then(|entry| self.font(entry));
+    }
+
+    /// The font of `entry`, read only the first time.
+    fn font(&mut self, entry: &FontEntry) -> Option<Rc<Font>> {
+        match entry {
+            FontEntry::Shared(id) => {
+                if let Some(known) = self.fonts.get(id) {
+                    return known.clone();
+                }
+                let font = self.read_font(&Object::Reference(*id));
+                self.fonts.insert(*id, font.clone());
+                font
+            }
+            FontEntry::Own(object, font) => font.get_or_init(|| self.read_font(object)).clone(),
+        }
+    }
+
+    fn read_font(&mut self, object: &Object) -> Option<Rc<Font>> {
+        let font = Font::read(self.doc, &self.layers, object);
+        let file_size = match &font {
+            Some(Font::Outlined(font)) => font.file_size,
+            _ => 0,
+        };
+        self.spend(FONT_WORK + file_size, 0);
+        font.map(Rc::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::display_list::{DisplayList, Item, Shape, Skipped};
+    use crate::geometry::{Matrix, Point};
+    use crate::interpreter::tests::{draw_page, sketch, stream};
+
+    // In these fonts, made by scripts/make_test_fonts.py, A is a square half
+    // as wide as the size and advances 0.6; B is a triangle and advances 0.7.
+    const UNICODE: &[u8] = include_bytes!("../assets/test/unicode.ttf");
+    const SYMBOL: &[u8] = include_bytes!("../assets/test/symbol.ttf");
+    const NAMES: &[u8] = include_bytes!("../assets/test/names.cff");
+    const CID: &[u8] = include_bytes!("../assets/test/cid.cff");
+
+    fn file(entries: &str, bytes: &[u8]) -> String {
+        let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        stream(&format!("/Filter /ASCIIHexDecode {entries}"), &digits)
+    }
+
+    /// Draws `content` with `font` as `/F`. Objects 6, 7... are `others`.
+    fn show(font: &str, others: &[&str], content: &str) -> DisplayList {
+        let mut objects = vec![font];
+        objects.extend(others);
+        let resources = "/Resources << /Font << /F 5 0 R >> >>";
+        draw_page(resources, content, &objects)
+    }
+
+    /// The same with a TrueType font that has the letters A and B.
+    fn show_letters(content: &str) -> DisplayList {
+        show(
+            "<< /Type /Font /Subtype /TrueType /Encoding /WinAnsiEncoding \
+             /FontDescriptor << /Flags 32 /FontFile2 6 0 R >> >>",
+            &[&file("", UNICODE)],
+            content,
+        )
+    }
+
+    fn round(value: f64) -> f64 {
+        (value * 1000.0).round() / 1000.0 + 0.0
+    }
+
+    /// Which letter a shape is, where, and how large in each direction.
+    fn letter(shape: &Shape) -> String {
+        let name = match shape.path.segments().len() {
+            4 => "B",
+            5 => "A",
+            _ => "?",
+        };
+        let Matrix([a, b, c, d, ..]) = shape.transform;
+        let at = shape.transform.apply(Point::new(0.0, 0.0));
+        let [x, y, a, b, c, d] = [at.x, at.y, a, b, c, d].map(round);
+        format!("{name} {x},{y} [{a} {b} {c} {d}]")
+    }
+
+    fn letters(list: &DisplayList) -> Vec<String> {
+        let glyphs = list.items.iter().filter_map(|item| match item {
+            Item::Glyph { shape, .. } => Some(letter(shape)),
+            _ => None,
+        });
+        glyphs.collect()
+    }
+
+    /// The letters with where they are, without their size.
+    fn places(list: &DisplayList) -> Vec<String> {
+        let place = |letter: String| letter.split(" [").next().unwrap_or_default().to_string();
+        letters(list).into_iter().map(place).collect()
+    }
+
+    #[test]
+    fn letters_are_drawn_one_after_the_other() {
+        let list = show_letters("1 0 0 rg BT /F 10 Tf 10 20 Td (AB) Tj (A) Tj ET");
+        assert_eq!(
+            letters(&list),
+            [
+                "A 10,180 [10 0 0 -10]",
+                "B 16,180 [10 0 0 -10]",
+                "A 23,180 [10 0 0 -10]"
+            ]
+        );
+        assert_eq!(
+            sketch(&list)[0],
+            "glyph 1,0,0,1 M10,180 L10,175 L15,175 L15,180 Z"
+        );
+        assert!(list.skipped.is_empty());
+    }
+
+    #[test]
+    fn spacing_scaling_and_rise_move_the_letters() {
+        let cases = [
+            ("2 Tc (AAA) Tj", ["A 0,200", "A 8,200", "A 16,200"]),
+            // Only the space is a word; the font has none, so it draws nothing.
+            ("3 Tw (A A) Tj (A) Tj", ["A 0,200", "A 10,200", "A 16,200"]),
+            ("50 Tz 2 Tc (AAA) Tj", ["A 0,200", "A 4,200", "A 8,200"]),
+            (
+                "4 Ts (A) Tj 0 Ts (AA) Tj",
+                ["A 0,196", "A 6,200", "A 12,200"],
+            ),
+            (
+                "[(A) -100 (A) 200 (A)] TJ",
+                ["A 0,200", "A 7,200", "A 11,200"],
+            ),
+        ];
+        for (content, expected) in cases {
+            let list = show_letters(&format!("BT /F 10 Tf {content} ET"));
+            assert_eq!(places(&list), expected, "{content}");
+        }
+        let list = show_letters("BT /F 10 Tf 50 Tz (A) Tj ET");
+        assert_eq!(letters(&list), ["A 0,200 [5 0 0 -10]"]);
+    }
+
+    #[test]
+    fn lines_start_where_the_operators_say() {
+        let cases = [
+            ("10 20 Td (A) Tj 5 -6 Td (A) Tj", ["A 10,180", "A 15,186"]),
+            ("10 20 TD (A) Tj 0 -6 TD (A) Tj", ["A 10,180", "A 10,186"]),
+            ("0 50 Td 0 -6 TD (A) Tj T* (A) Tj", ["A 0,156", "A 0,162"]),
+            ("7 TL 0 50 Td (A) Tj T* (A) Tj", ["A 0,150", "A 0,157"]),
+            ("7 TL 0 50 Td (A) Tj (A) '", ["A 0,150", "A 0,157"]),
+            ("7 TL (B) Tj 1 0 0 1 3 4 Tm (A) Tj", ["B 0,200", "A 3,196"]),
+        ];
+        for (content, expected) in cases {
+            let list = show_letters(&format!("BT /F 10 Tf {content} ET"));
+            assert_eq!(places(&list), expected, "{content}");
+        }
+        // The two numbers are the spaces between words and between letters.
+        let list = show_letters("BT /F 10 Tf 7 TL 3 1 (A AA) \" (A) Tj ET");
+        assert_eq!(
+            places(&list),
+            ["A 0,207", "A 12,207", "A 19,207", "A 26,207"]
+        );
+    }
+
+    #[test]
+    fn each_text_object_starts_at_the_origin() {
+        let list = show_letters("2 0 0 2 0 0 cm BT /F 10 Tf 5 5 Td (A) Tj ET BT (A) Tj ET");
+        assert_eq!(
+            letters(&list),
+            ["A 10,190 [20 0 0 -20]", "A 0,200 [20 0 0 -20]"]
+        );
+    }
+
+    #[test]
+    fn the_font_is_part_of_the_state() {
+        let list = show_letters("/F 10 Tf q /F 20 Tf BT (A) Tj ET Q BT (A) Tj ET");
+        assert_eq!(
+            letters(&list),
+            ["A 0,200 [20 0 0 -20]", "A 0,200 [10 0 0 -10]"]
+        );
+    }
+
+    #[test]
+    fn a_state_dictionary_can_set_the_font() {
+        let font = "<< /Subtype /TrueType /FontDescriptor << /FontFile2 6 0 R >> >>";
+        let resources = "/Resources << /ExtGState << /G << /Font [5 0 R 10] >> >> >>";
+        let list = draw_page(resources, "/G gs BT (A) Tj ET", &[font, &file("", UNICODE)]);
+        assert_eq!(letters(&list), ["A 0,200 [10 0 0 -10]"]);
+    }
+
+    #[test]
+    fn the_mode_says_how_letters_are_painted() {
+        let kinds = |mode: u8| {
+            let list = show_letters(&format!("BT /F 10 Tf {mode} Tr (A) Tj ET 0 0 1 1 re f"));
+            let kind = |line: String| line.split(' ').next().unwrap_or_default().to_string();
+            let kinds: Vec<String> = sketch(&list).into_iter().map(kind).collect();
+            kinds.join(" ")
+        };
+        assert_eq!(kinds(0), "glyph fill");
+        assert_eq!(kinds(1), "stroke fill");
+        assert_eq!(kinds(2), "glyph stroke fill");
+        assert_eq!(kinds(3), "fill");
+        assert_eq!(kinds(4), "glyph clip fill unclip");
+        assert_eq!(kinds(5), "stroke clip fill unclip");
+        assert_eq!(kinds(6), "glyph stroke clip fill unclip");
+        assert_eq!(kinds(7), "clip fill unclip");
+    }
+
+    #[test]
+    fn stroked_and_clipping_letters_are_where_they_should() {
+        let list = show_letters("BT /F 10 Tf 5 Tr 10 20 Td (AA) Tj ET");
+        let square = "M10,180 L10,175 L15,175 L15,180 Z";
+        let next = "M16,180 L16,175 L21,175 L21,180 Z";
+        assert_eq!(
+            sketch(&list),
+            [
+                format!("stroke 0,0,0,1 {square}"),
+                format!("stroke 0,0,0,1 {next}"),
+                format!("clip {square} {next}"),
+                "unclip".into()
+            ]
+        );
+        // The width of the line does not grow with the size of the letter.
+        let Item::Stroke { shape, .. } = &list.items[0] else {
+            panic!("should be a stroke");
+        };
+        assert_eq!(shape.transform.scale(), 1.0);
+    }
+
+    #[test]
+    fn invisible_text_moves_the_pen_without_drawing() {
+        let list = show_letters("BT /F 10 Tf 3 Tr (A) Tj 0 Tr (A) Tj ET");
+        assert_eq!(places(&list), ["A 6,200"]);
+    }
+
+    #[test]
+    fn widths_of_the_file_win_over_those_of_the_font() {
+        let font = "<< /Subtype /TrueType /FirstChar 65 /Widths [900 8 0 R] \
+            /FontDescriptor << /MissingWidth 300 /FontFile2 6 0 R >> >>";
+        let others = [&file("", UNICODE), "null", "400"];
+        let list = show(font, &others, "BT /F 10 Tf (ABA A) Tj ET");
+        assert_eq!(
+            places(&list),
+            ["A 0,200", "B 9,200", "A 13,200", "A 25,200"]
+        );
+    }
+
+    #[test]
+    fn a_symbolic_font_is_read_by_code() {
+        let font = "<< /Subtype /TrueType /FontDescriptor << /Flags 4 /FontFile2 6 0 R >> >>";
+        let list = show(font, &[&file("", SYMBOL)], "BT /F 10 Tf (AB) Tj ET");
+        assert_eq!(places(&list), ["B 0,200", "A 7,200"]);
+    }
+
+    #[test]
+    fn a_font_with_names_follows_the_encoding() {
+        let shown = |encoding: &str| {
+            let font =
+                format!("<< /Subtype /Type1 {encoding} /FontDescriptor << /FontFile3 6 0 R >> >>");
+            let program = file("/Subtype /Type1C", NAMES);
+            places(&show(&font, &[&program], "BT /F 10 Tf (Ab\\001) Tj ET"))
+        };
+        assert_eq!(shown(""), ["A 0,200"]);
+        assert_eq!(shown("/Encoding /WinAnsiEncoding"), ["A 0,200"]);
+        let differences = "/Encoding << /Differences [1 /A 65 /B 98 /A] >>";
+        assert_eq!(shown(differences), ["B 0,200", "A 7,200", "A 13,200"]);
+        // Names may also say the character.
+        let differences = "/Encoding << /Differences [65 /uni0042 98 /u0041] >>";
+        assert_eq!(shown(differences), ["B 0,200", "A 7,200"]);
+    }
+
+    fn composite(entries: &str, descendant: &str, others: &[&str], content: &str) -> DisplayList {
+        let font = format!("<< /Subtype /Type0 {entries} /DescendantFonts [6 0 R] >>");
+        let mut objects = vec![descendant];
+        objects.extend(others);
+        show(&font, &objects, content)
+    }
+
+    #[test]
+    fn a_composite_font_goes_through_character_identifiers() {
+        let descendant = "<< /Subtype /CIDFontType0 /DW 800 /W [5 [300] 8 9 400] \
+            /FontDescriptor << /FontFile3 7 0 R >> >>";
+        let program = file("/Subtype /CIDFontType0C", CID);
+        let list = composite(
+            "/Encoding /Identity-H",
+            descendant,
+            &[&program],
+            "BT /F 10 Tf 1 Tw <0005000900050007 0005> Tj ET",
+        );
+        // 7 is not in the font: it takes its place and draws nothing.
+        let expected = ["A 0,200", "B 3,200", "A 7,200", "A 18,200"];
+        assert_eq!(places(&list), expected);
+    }
+
+    #[test]
+    fn a_composite_truetype_font_maps_identifiers_to_glyphs() {
+        let shown = |map: &str| {
+            let descendant = format!(
+                "<< /Subtype /CIDFontType2 /DW 1000 {map} \
+                 /FontDescriptor << /FontFile2 7 0 R >> >>"
+            );
+            let others = [&file("", UNICODE), &file("", &[0, 0, 0, 2, 0, 1])];
+            let content = "BT /F 10 Tf <00010002> Tj ET";
+            places(&composite(
+                "/Encoding /Identity-H",
+                &descendant,
+                &[others[0], others[1]],
+                content,
+            ))
+        };
+        assert_eq!(shown(""), ["A 0,200", "B 10,200"]);
+        assert_eq!(shown("/CIDToGIDMap /Identity"), ["A 0,200", "B 10,200"]);
+        assert_eq!(shown("/CIDToGIDMap 8 0 R"), ["B 0,200", "A 10,200"]);
+    }
+
+    #[test]
+    fn an_encoding_in_the_file_can_mix_codes_of_several_lengths() {
+        let map = stream(
+            "/Type /CMap",
+            "/WMode 0 def 2 begincodespacerange <00> <7F> <8000> <FFFF> endcodespacerange \
+             1 begincidchar <41> 5 endcidchar 1 begincidrange <8000> <8010> 9 endcidrange",
+        );
+        let descendant = "<< /Subtype /CIDFontType0 /FontDescriptor << /FontFile3 7 0 R >> >>";
+        let program = file("/Subtype /CIDFontType0C", CID);
+        let list = composite(
+            "/Encoding 8 0 R",
+            descendant,
+            &[&program, &map],
+            "BT /F 10 Tf <4180004141> Tj ET",
+        );
+        // Without /DW, everything advances by one size.
+        assert_eq!(
+            places(&list),
+            ["A 0,200", "B 10,200", "A 20,200", "A 30,200"]
+        );
+    }
+
+    #[test]
+    fn vertical_text_goes_down_from_the_top_center() {
+        let shown = |entries: &str| {
+            let descendant = format!(
+                "<< /Subtype /CIDFontType0 /DW 600 {entries} \
+                 /FontDescriptor << /FontFile3 7 0 R >> >>"
+            );
+            let program = file("/Subtype /CIDFontType0C", CID);
+            let content = "BT /F 10 Tf 50 100 Td <00050009> Tj ET";
+            places(&composite(
+                "/Encoding /Identity-V",
+                &descendant,
+                &[&program],
+                content,
+            ))
+        };
+        assert_eq!(shown(""), ["A 47,108.8", "B 47,118.8"]);
+        assert_eq!(shown("/DW2 [500 -700]"), ["A 47,105", "B 47,112"]);
+        assert_eq!(
+            shown("/W2 [5 [-900 100 200] 9 9 -1 0 0]"),
+            ["A 49,102", "B 50,109"]
+        );
+    }
+
+    #[test]
+    fn standard_fonts_need_no_file() {
+        let shown = |name: &str| {
+            let font = format!("<< /Subtype /Type1 /BaseFont /{name} >>");
+            show(&font, &[], "BT /F 1000 Tf (AAA) Tj ET")
+        };
+        let advance = |list: &DisplayList| {
+            let Item::Glyph { shape, .. } = &list.items[1] else {
+                panic!("should be a letter");
+            };
+            round(shape.transform.0[4])
+        };
+        let widths = [
+            ("Helvetica", 667.0),
+            ("Helvetica-Bold", 722.0),
+            ("Times-Roman", 722.0),
+            ("Times-Italic", 611.0),
+            ("Courier-Bold", 600.0),
+            ("Symbol", 722.0),
+            ("ZapfDingbats", 692.0),
+        ];
+        for (name, width) in widths {
+            let list = shown(name);
+            assert_eq!(list.items.len(), 3, "{name}");
+            assert_eq!(advance(&list), width, "{name}");
+            assert!(list.skipped.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_font_that_is_missing_is_replaced_by_a_similar_one() {
+        let shape = |font: &str| {
+            let list = show(font, &[], "BT /F 1000 Tf (A) Tj ET");
+            let [Item::Glyph { shape, .. }] = &list.items[..] else {
+                panic!("should draw one letter: {font}");
+            };
+            (shape.path.clone(), list.skipped.clone())
+        };
+        let standard = |name: &str| shape(&format!("<< /Subtype /Type1 /BaseFont /{name} >>")).0;
+        let cases = [
+            (
+                "/BaseFont /ABCDEF+Garamond-BoldItalic",
+                2,
+                "Times-BoldItalic",
+            ),
+            ("/BaseFont /Verdana,Bold", 32, "Helvetica-Bold"),
+            ("/BaseFont /Mono", 1, "Courier"),
+            ("/BaseFont /Other", 32 + 64, "Helvetica-Oblique"),
+            ("/BaseFont /Heavy", 1 << 18, "Helvetica-Bold"),
+            ("", 32, "Helvetica"),
+        ];
+        for (name, flags, similar) in cases {
+            let font =
+                format!("<< /Subtype /TrueType {name} /FontDescriptor << /Flags {flags} >> >>");
+            let (path, skipped) = shape(&font);
+            assert_eq!(path, standard(similar), "{name}");
+            assert_eq!(skipped.into_iter().collect::<Vec<_>>(), [Skipped::Fonts]);
+        }
+        // These are the standard ones with other names.
+        for (name, same) in [
+            ("Arial,Bold", "Helvetica-Bold"),
+            ("TimesNewRoman", "Times-Roman"),
+        ] {
+            let (path, skipped) = shape(&format!("<< /Subtype /TrueType /BaseFont /{name} >>"));
+            assert_eq!(path, standard(same), "{name}");
+            assert!(skipped.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_similar_font_is_narrowed_to_fit() {
+        let shown = |width: u32| {
+            let font =
+                format!("<< /Subtype /Type1 /BaseFont /Slim /FirstChar 65 /Widths [{width}] >>");
+            let list = show(&font, &[], "BT /F 1000 Tf (A) Tj ET");
+            let Item::Glyph { shape, .. } = &list.items[0] else {
+                panic!("should draw a letter");
+            };
+            round(shape.transform.0[0])
+        };
+        assert_eq!(shown(800), 1000.0);
+        assert_eq!(shown(333), round(1000.0 * 333.0 / 667.0));
+    }
+
+    #[test]
+    fn a_composite_font_that_is_missing_is_replaced_if_letters_are_known() {
+        let descendant = "<< /Subtype /CIDFontType0 /BaseFont /Ryumin \
+            /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>";
+        // 34 is A in Adobe-Japan1, and 1200 a Japanese character.
+        let shown = |code: &str| {
+            let content = format!("BT /F 10 Tf <{code}> Tj ET");
+            let list = composite("/Encoding /Identity-H", descendant, &[], &content);
+            (
+                list.items.len(),
+                list.skipped.into_iter().collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(shown("0022"), (1, vec![Skipped::Fonts]));
+        assert_eq!(shown("04B0"), (0, vec![Skipped::Text]));
+        let map = stream("", "1 beginbfchar <0007> <0041> endbfchar");
+        let list = composite(
+            "/Encoding /Identity-H /ToUnicode 7 0 R",
+            "<< /Subtype /CIDFontType2 /BaseFont /Arial >>",
+            &[&map],
+            "BT /F 10 Tf <0007> Tj ET",
+        );
+        assert_eq!(list.items.len(), 1);
+    }
+
+    #[test]
+    fn a_predefined_encoding_gives_the_identifiers() {
+        let descendant = "<< /Subtype /CIDFontType0 /BaseFont /Ryumin /W [34 34 500] \
+            /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>";
+        let content = "BT /F 10 Tf <00410041> Tj ET";
+        let list = composite("/Encoding /UniJIS-UCS2-H", descendant, &[], content);
+        assert_eq!(list.items.len(), 2);
+        let Item::Glyph { shape, .. } = &list.items[1] else {
+            panic!("should be a letter");
+        };
+        assert_eq!(shape.transform.0[4], 5.0);
+    }
+
+    fn drawn_font(entries: &str, others: &[&str], content: &str) -> DisplayList {
+        let font = format!(
+            "<< /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] /FirstChar 97 /Widths [80 50] \
+             /Encoding << /Differences [97 /box /line] >> \
+             /CharProcs << /box 6 0 R /line 7 0 R >> {entries} >>"
+        );
+        show(&font, others, content)
+    }
+
+    #[test]
+    fn the_letters_of_a_drawn_font_are_content() {
+        // The box says that its color is that of the text; the line, its own.
+        let square = stream("", "80 0 0 0 50 50 d1 0 1 0 rg 0 0 50 50 re f");
+        let line = stream("", "50 0 d0 0 0 1 rg 0 0 10 50 re f");
+        let list = drawn_font(
+            "",
+            &[&square, &line],
+            "1 0 0 rg BT /F 10 Tf 10 20 Td (abzb) Tj ET 0 0 1 1 re f",
+        );
+        assert_eq!(
+            sketch(&list),
+            [
+                "fill 1,0,0,1 M10,180 L15,180 L15,175 L10,175 Z",
+                "fill 0,0,1,1 M18,180 L19,180 L19,175 L18,175 Z",
+                "fill 0,0,1,1 M23,180 L24,180 L24,175 L23,175 Z",
+                "fill 1,0,0,1 M0,200 L1,200 L1,199 L0,199 Z",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drawn_letter_can_have_text_but_not_itself() {
+        let own = stream("", "80 0 d0 BT /F 100 Tf (a) Tj ET 0 0 50 50 re f");
+        let line = stream("", "50 0 d0");
+        let resources = "/Resources << /Font << /F 5 0 R >> >>";
+        let content = "BT /F 10 Tf (aa) Tj ET";
+        let list = drawn_font(resources, &[&own, &line], content);
+        assert_eq!(list.items.len(), 2);
+        assert!(sketch(&list)[1].contains("M8,200"), "{:?}", sketch(&list));
+    }
+
+    #[test]
+    fn text_without_a_usable_font_is_noted_as_missing() {
+        let missing = draw_page("", "BT /F 10 Tf (A) Tj ET (A) Tj", &[]);
+        assert_eq!(missing.items, []);
+        assert!(missing.skipped.contains(&Skipped::Text));
+        for font in [
+            "<< /Subtype /Type0 >>",
+            "<< /Subtype /Type3 >>",
+            "null",
+            "7",
+        ] {
+            let list = show(font, &[], "BT /F 10 Tf (A) Tj ET");
+            assert_eq!(list.items, [], "{font}");
+            assert!(list.skipped.contains(&Skipped::Text), "{font}");
+        }
+        // A broken file counts as a missing one.
+        let font = "<< /Subtype /TrueType /FontDescriptor << /FontFile2 6 0 R >> >>";
+        let list = show(font, &[&file("", &UNICODE[..100])], "BT /F 10 Tf (A) Tj ET");
+        assert_eq!(list.items.len(), 1);
+        assert!(list.skipped.contains(&Skipped::Fonts));
+    }
+
+    #[test]
+    fn a_font_that_is_a_direct_object_also_works() {
+        let font = "<< /Subtype /TrueType /FontDescriptor << /FontFile2 5 0 R >> >>";
+        let resources = format!("/Resources << /Font << /F {font} >> >>");
+        let list = draw_page(&resources, "BT /F 10 Tf (A) Tj ET", &[&file("", UNICODE)]);
+        assert_eq!(places(&list), ["A 0,200"]);
+    }
+}

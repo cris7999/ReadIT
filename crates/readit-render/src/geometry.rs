@@ -98,6 +98,33 @@ impl Path {
         self.draw(point, Segment::Curve(control1, control2, point));
     }
 
+    /// A curve with one control point.
+    pub fn quad_to(&mut self, control: Point, point: Point) {
+        let Some(start) = self.current_point() else {
+            return;
+        };
+        let near = |end: Point| {
+            let part = |end: f64, control: f64| end + (control - end) * 2.0 / 3.0;
+            Point::new(part(end.x, control.x), part(end.y, control.y))
+        };
+        self.curve_to(near(start), near(point), point);
+    }
+
+    /// Adds the subpaths of `other`, moved by `matrix`.
+    pub fn append(&mut self, other: &Path, matrix: &Matrix) {
+        let at = |point: &Point| matrix.apply(*point);
+        self.segments
+            .extend(other.segments.iter().map(|segment| match segment {
+                Segment::Move(point) => Segment::Move(at(point)),
+                Segment::Line(point) => Segment::Line(at(point)),
+                Segment::Curve(a, b, point) => Segment::Curve(at(a), at(b), at(point)),
+                Segment::Close => Segment::Close,
+            }));
+        if let Some((start, point)) = &other.pen {
+            self.pen = Some((at(start), at(point)));
+        }
+    }
+
     pub fn close(&mut self) {
         if let Some((start, point)) = &mut self.pen
             && self.segments.last() != Some(&Segment::Close)

@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 readit-core = { path = "../readit-core" }
+hayro-cmap.workspace = true
+skrifa.workspace = true
 vello_cpu.workspace = true
 
 [dev-dependencies]

@@ -2,6 +2,7 @@
 //! (ISO 32000-2 §8 and Annex A).
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use readit_core::content::Content;
@@ -13,10 +14,12 @@ use readit_core::page::{Page, Rotation};
 use crate::color::ColorSpace;
 use crate::dict::{entry, number, number_array};
 use crate::display_list::{Color, DisplayList, FillRule, Item, Shape, Skipped};
+use crate::font::Font;
 use crate::geometry::{Matrix, Path, Point};
 use crate::layers::Layers;
-use crate::resources::{Form, Resources, XObject};
+use crate::resources::{FontEntry, Form, Resources, XObject};
 use crate::state::{Side, State};
+use crate::text::TextObject;
 
 /// Most bytes of content run for one page, counting a form each time it is
 /// drawn: a small file may draw the same form millions of times.
@@ -87,28 +90,32 @@ fn page_space(page: &Page) -> (f64, f64, Matrix) {
     }
 }
 
-struct Interpreter<'a> {
-    doc: &'a Document,
-    layers: Layers,
+pub(crate) struct Interpreter<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) layers: Layers,
     /// The marked parts of the content that are open, and whether each is in
     /// a layer that is not drawn.
     marks: Vec<bool>,
     items: Vec<Item>,
-    skipped: BTreeSet<Skipped>,
-    state: State,
+    pub(crate) skipped: BTreeSet<Skipped>,
+    pub(crate) state: State,
     saved: Vec<State>,
     /// The saved states that belong to the content being run start here.
     first_saved: usize,
     path: Path,
     /// Set by `W`: the path also clips once it is painted.
     pending_clip: Option<FillRule>,
+    pub(crate) text: TextObject,
+    /// The content is a letter painted with the color of the text.
+    pub(crate) keeps_color: bool,
+    pub(crate) fonts: HashMap<ObjectId, Option<Rc<Font>>>,
     xobjects: HashMap<ObjectId, XObject>,
     /// The forms being drawn, each inside the one before.
     open_forms: Vec<ObjectId>,
     work_left: usize,
     parts_left: usize,
     /// Set when a limit is reached: nothing else is drawn.
-    stopped: bool,
+    pub(crate) stopped: bool,
 }
 
 impl<'a> Interpreter<'a> {
@@ -124,6 +131,9 @@ impl<'a> Interpreter<'a> {
             first_saved: 0,
             path: Path::default(),
             pending_clip: None,
+            text: TextObject::default(),
+            keeps_color: false,
+            fonts: HashMap::new(),
             xobjects: HashMap::new(),
             open_forms: Vec::new(),
             work_left: MAX_WORK,
@@ -134,9 +144,11 @@ impl<'a> Interpreter<'a> {
 
     /// Runs `content` and leaves the state as it was, except for what the
     /// content changed without `q`.
-    fn run(&mut self, content: &[u8], resources: &Resources) {
+    pub(crate) fn run(&mut self, content: &[u8], resources: &Resources) {
         let outer = std::mem::replace(&mut self.first_saved, self.saved.len());
         let outer_marks = std::mem::take(&mut self.marks);
+        let outer_text = std::mem::take(&mut self.text);
+        let outer_keeps_color = std::mem::take(&mut self.keeps_color);
         self.spend(content.len(), 0);
         let mut reader = Content::new(content);
         let mut operands = Vec::new();
@@ -150,6 +162,8 @@ impl<'a> Interpreter<'a> {
         }
         self.first_saved = outer;
         self.marks = outer_marks;
+        self.text = outer_text;
+        self.keeps_color = outer_keeps_color;
         self.path = Path::default();
         self.pending_clip = None;
     }
@@ -161,6 +175,8 @@ impl<'a> Interpreter<'a> {
             || self.mark_operator(operator, operands, resources)
             || self.state_operator(operator, operands)
             || self.style_operator(operator, operands)
+            || self.text_operator(operator, operands, resources)
+            || (self.keeps_color && is_color_operator(operator))
             || self.device_color_operator(operator, operands)
             || self.color_operator(operator, operands, resources)
             || self.resource_operator(operator, operands, resources)
@@ -175,7 +191,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Counts `work` and `parts` against the limits of the page.
-    fn spend(&mut self, work: usize, parts: usize) {
+    pub(crate) fn spend(&mut self, work: usize, parts: usize) {
         let work_left = self.work_left.checked_sub(work);
         let parts_left = self.parts_left.checked_sub(parts);
         if let (Some(work_left), Some(parts_left)) = (work_left, parts_left) {
@@ -186,7 +202,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn push(&mut self, item: Item) {
+    pub(crate) fn push(&mut self, item: Item) {
         self.spend(0, 1);
         self.items.push(item);
     }
@@ -270,7 +286,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn stroke(&mut self, shape: Shape) {
+    pub(crate) fn stroke(&mut self, shape: Shape) {
         if let Some(color) = self.visible_color(Side::Stroke) {
             let style = self.state.style.clone();
             self.spend(0, style.dashes.len());
@@ -283,7 +299,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The color to paint with, noting down what is not exact.
-    fn visible_color(&mut self, side: Side) -> Option<Color> {
+    pub(crate) fn visible_color(&mut self, side: Side) -> Option<Color> {
         let ink = *self.state.ink(side);
         let Some(color) = ink.color else {
             self.skipped.insert(Skipped::Patterns);
@@ -298,7 +314,7 @@ impl<'a> Interpreter<'a> {
         })
     }
 
-    fn clip(&mut self, shape: Shape, rule: FillRule) {
+    pub(crate) fn clip(&mut self, shape: Shape, rule: FillRule) {
         self.push(Item::Clip { shape, rule });
         self.state.clips += 1;
     }
@@ -337,7 +353,7 @@ impl<'a> Interpreter<'a> {
         true
     }
 
-    fn is_hidden(&self) -> bool {
+    pub(crate) fn is_hidden(&self) -> bool {
         self.marks.last() == Some(&true)
     }
 
@@ -359,14 +375,14 @@ impl<'a> Interpreter<'a> {
         true
     }
 
-    fn save(&mut self) {
+    pub(crate) fn save(&mut self) {
         self.saved.push(self.state.clone());
         if self.saved.len() > MAX_SAVED {
             self.stop();
         }
     }
 
-    fn restore(&mut self) {
+    pub(crate) fn restore(&mut self) {
         if let Some(state) = self.saved.pop() {
             self.close_clips(state.clips);
             self.state = state;
@@ -374,7 +390,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Applies `matrix` before the current one, unless numbers overflow.
-    fn concatenate(&mut self, matrix: Matrix) {
+    pub(crate) fn concatenate(&mut self, matrix: Matrix) {
         let matrix = matrix.then(&self.state.matrix);
         if matrix.is_finite() {
             self.state.matrix = matrix;
@@ -430,6 +446,12 @@ impl<'a> Interpreter<'a> {
         if let Object::Array(dash) = entry(doc, dict, "D") {
             let dash: Vec<_> = dash.iter().filter_map(|o| doc.resolve(o).ok()).collect();
             self.set_dashes(&dash);
+        }
+        if let Object::Array(font) = entry(doc, dict, "Font")
+            && let [font, size] = &font[..]
+        {
+            let size = number(size).unwrap_or(0.0);
+            self.set_font(Some(&FontEntry::new(font)), size);
         }
         if !is_normal_blend(&entry(doc, dict, "BM")) {
             self.skipped.insert(Skipped::BlendModes);
@@ -497,8 +519,10 @@ impl<'a> Interpreter<'a> {
         operands: &[Object],
         resources: &Resources,
     ) -> bool {
-        let [.., Object::Name(name)] = operands else {
-            return false;
+        let (name, size) = match operands {
+            [.., Object::Name(name)] => (name, 0.0),
+            [.., Object::Name(name), size] => (name, number(size).unwrap_or(0.0)),
+            _ => return false,
         };
         match operator {
             b"gs" => {
@@ -513,6 +537,7 @@ impl<'a> Interpreter<'a> {
                     self.draw_xobject(*id, resources);
                 }
             }
+            b"Tf" => self.set_font(resources.fonts.get(name), size),
             _ => return false,
         }
         true
@@ -520,7 +545,7 @@ impl<'a> Interpreter<'a> {
 
     fn draw_xobject(&mut self, id: ObjectId, resources: &Resources) {
         match self.xobject(id) {
-            XObject::Form(form) => self.draw_form(id, &form, resources),
+            XObject::Form(form) => self.nest(id, |inner| inner.draw_form(&form, resources)),
             XObject::Image => {
                 self.skipped.insert(Skipped::Images);
             }
@@ -542,8 +567,9 @@ impl<'a> Interpreter<'a> {
         xobject
     }
 
-    fn draw_form(&mut self, id: ObjectId, form: &Form, outer: &Resources) {
-        // A form that draws itself would never end.
+    /// Lets `draw` run the content `id`, inside of what is being drawn.
+    pub(crate) fn nest(&mut self, id: ObjectId, draw: impl FnOnce(&mut Self)) {
+        // Content that draws itself would never end.
         if self.open_forms.contains(&id) {
             return;
         }
@@ -553,6 +579,11 @@ impl<'a> Interpreter<'a> {
         }
         self.open_forms.push(id);
         self.spend(FORM_WORK, 0);
+        draw(self);
+        self.open_forms.pop();
+    }
+
+    fn draw_form(&mut self, form: &Form, outer: &Resources) {
         let alpha = self.state.fill.alpha;
         let group = form.is_group && alpha < 1.0;
         if group {
@@ -570,7 +601,6 @@ impl<'a> Interpreter<'a> {
         if group {
             self.push(Item::EndGroup);
         }
-        self.open_forms.pop();
     }
 
     fn clip_to_box(&mut self, form: &Form) {
@@ -590,7 +620,6 @@ impl<'a> Interpreter<'a> {
 
     fn skipped_operator(&mut self, operator: &[u8]) -> bool {
         let skipped = match operator {
-            b"Tj" | b"TJ" | b"'" | b"\"" => Skipped::Text,
             b"BI" => Skipped::Images,
             b"sh" => Skipped::Shadings,
             _ => return false,
@@ -602,12 +631,17 @@ impl<'a> Interpreter<'a> {
     }
 }
 
+fn is_color_operator(operator: &[u8]) -> bool {
+    let operator = operator.to_ascii_lowercase();
+    [&b"g"[..], b"rg", b"k", b"cs", b"sc", b"scn"].contains(&&operator[..])
+}
+
 fn numbers(operands: &[Object]) -> Vec<f64> {
     operands.iter().filter_map(number).collect()
 }
 
 /// The last `N` operands, if all are numbers.
-fn last_numbers<const N: usize>(operands: &[Object]) -> Option<[f64; N]> {
+pub(crate) fn last_numbers<const N: usize>(operands: &[Object]) -> Option<[f64; N]> {
     let first = operands.len().checked_sub(N)?;
     let mut values = [0.0; N];
     for (value, operand) in values.iter_mut().zip(&operands[first..]) {
@@ -627,7 +661,7 @@ fn is_normal_blend(mode: &Object) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::display_list::{
         Color, FillRule, Item, LineCap, LineJoin, Shape, Skipped, StrokeStyle,
@@ -636,7 +670,7 @@ mod tests {
     use readit_core::test_pdf::pdf;
 
     /// The drawing of a 100 × 200 page. `others` are objects 5, 6...
-    fn draw_page(page: &str, content: &str, others: &[&str]) -> DisplayList {
+    pub(crate) fn draw_page(page: &str, content: &str, others: &[&str]) -> DisplayList {
         draw_file("<< /Type /Catalog /Pages 2 0 R >>", page, content, others)
     }
 
@@ -667,17 +701,17 @@ mod tests {
         display_list_within(&doc, &pages[0], max_parts).expect("should be drawn")
     }
 
-    fn stream(entries: &str, data: &str) -> String {
+    pub(crate) fn stream(entries: &str, data: &str) -> String {
         let length = data.len();
         format!("<< {entries} /Length {length} >>\nstream\n{data}\nendstream")
     }
 
-    fn draw(content: &str) -> DisplayList {
+    pub(crate) fn draw(content: &str) -> DisplayList {
         draw_page("", content, &[])
     }
 
     /// The items, with their points on the page, as short texts.
-    fn sketch(list: &DisplayList) -> Vec<String> {
+    pub(crate) fn sketch(list: &DisplayList) -> Vec<String> {
         list.items.iter().map(sketch_item).collect()
     }
 
@@ -689,6 +723,7 @@ mod tests {
             Item::Stroke { shape, color, .. } => {
                 format!("stroke {} {}", paint(color), points(shape))
             }
+            Item::Glyph { shape, color } => format!("glyph {} {}", paint(color), points(shape)),
             Item::Clip { shape, rule } => format!("clip{} {}", mark(*rule), points(shape)),
             Item::Unclip => "unclip".into(),
             Item::Group { alpha } => format!("group {alpha}"),

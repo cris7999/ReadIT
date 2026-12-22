@@ -5,18 +5,20 @@ use std::sync::Arc;
 use crate::color::ColorSpace;
 use crate::display_list::{Color, LineCap, LineJoin, StrokeStyle};
 use crate::geometry::Matrix;
+use crate::text::TextStyle;
 
 /// By their number in a file.
 const LINE_CAPS: [LineCap; 3] = [LineCap::Butt, LineCap::Round, LineCap::Square];
 const LINE_JOINS: [LineJoin; 3] = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct State {
     /// From the current coordinates to the page.
     pub(crate) matrix: Matrix,
     pub(crate) fill: Ink,
     pub(crate) stroke: Ink,
     pub(crate) style: Arc<StrokeStyle>,
+    pub(crate) text: TextStyle,
     /// How many clips are open.
     pub(crate) clips: usize,
 }
@@ -28,6 +30,7 @@ impl State {
             fill: Ink::default(),
             stroke: Ink::default(),
             style: Arc::default(),
+            text: TextStyle::default(),
             clips: 0,
         }
     }

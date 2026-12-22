@@ -21,6 +21,10 @@ all = { level = "warn", priority = -1 }
 miniz_oxide = "0.9.1"
 # Writes PNG files; forbids unsafe code.
 png = "0.18.1"
+# Which characters the codes of Asian fonts are; forbids unsafe code.
+hayro-cmap = "0.1.2"
+# Reads font files of every format; forbids unsafe code.
+skrifa = { version = "0.50.0", features = ["type1"] }
 # Draws paths on the CPU with several threads; forbids unsafe code.
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
 # The window. Linux libraries are loaded when it runs, not needed to build.

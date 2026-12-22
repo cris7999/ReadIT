@@ -81,6 +81,11 @@ impl Painter<'_> {
                 self.context.set_paint(paint(*color));
                 self.context.fill_path(&outline);
             }
+            Item::Glyph { shape, color } => {
+                let outline = self.outline(shape, FillRule::NonZero);
+                self.context.set_paint(paint(*color));
+                self.context.fill_path(&outline);
+            }
             Item::Stroke {
                 shape,
                 style,

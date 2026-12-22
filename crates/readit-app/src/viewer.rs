@@ -466,6 +466,7 @@ fn command(mut pressed: impl FnMut(Modifiers, Key) -> bool) -> Option<Command> {
 fn name(skipped: Skipped) -> &'static str {
     match skipped {
         Skipped::Text => "texto",
+        Skipped::Fonts => "tipografías exactas",
         Skipped::Images => "imágenes",
         Skipped::Shadings => "degradados",
         Skipped::Patterns => "patrones",
@@ -645,7 +646,7 @@ mod tests {
     fn each_kind_of_missing_drawing_has_its_name() {
         use Skipped::*;
         let all = [
-            Text, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
+            Text, Fonts, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
         ];
         let names: BTreeSet<&str> = all.into_iter().map(name).collect();
         assert_eq!(names.len(), all.len());

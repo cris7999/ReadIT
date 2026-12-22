@@ -24,6 +24,12 @@ pub enum Item {
         rule: FillRule,
         color: Color,
     },
+    /// Filled by the nonzero rule. Apart from [`Item::Fill`] because small
+    /// letters look best with their true thickness.
+    Glyph {
+        shape: Shape,
+        color: Color,
+    },
     Stroke {
         shape: Shape,
         style: Arc<StrokeStyle>,
@@ -112,6 +118,8 @@ pub enum LineJoin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Skipped {
     Text,
+    /// Fonts that are not in the file, shown with similar ones.
+    Fonts,
     Images,
     Shadings,
     Patterns,
@@ -127,6 +135,7 @@ impl fmt::Display for Skipped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Skipped::Text => "text",
+            Skipped::Fonts => "exact fonts",
             Skipped::Images => "images",
             Skipped::Shadings => "shadings",
             Skipped::Patterns => "patterns",
@@ -146,7 +155,7 @@ mod tests {
     fn each_kind_of_missing_drawing_has_its_name() {
         use Skipped::*;
         let all = [
-            Text, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
+            Text, Fonts, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
         ];
         let names: BTreeSet<String> = all.iter().map(ToString::to_string).collect();
         assert_eq!(names.len(), all.len());
