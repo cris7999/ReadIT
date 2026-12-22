@@ -3,9 +3,15 @@
 // Without this, Windows opens a console next to the window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod command;
+mod drawings;
+mod icon;
 mod layout;
+mod open_file;
 #[cfg(test)]
 mod test_file;
+mod theme;
+mod view;
 mod viewer;
 mod worker;
 
@@ -19,7 +25,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ReadIT")
-            .with_inner_size([1000.0, 800.0]),
+            .with_inner_size([1000.0, 800.0])
+            .with_min_inner_size([560.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -27,6 +34,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|creation| {
             let ctx = &creation.egui_ctx;
+            theme::apply(ctx);
             // These keys change the zoom of the document, not of the window.
             ctx.options_mut(|options| options.zoom_with_keyboard = false);
             let mut viewer = Viewer::default();

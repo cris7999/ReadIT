@@ -6,6 +6,9 @@ use std::ops::Range;
 /// The space around pages.
 pub const GAP: f64 = 8.0;
 
+/// A page that starts less than this from the start of the window is there.
+const ALIGNED: f64 = 1.0;
+
 /// A place in the window or in the document.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Position {
@@ -52,6 +55,11 @@ impl Layout {
         self.width
     }
 
+    pub fn tallest_page(&self) -> f64 {
+        let heights = self.pages.iter().map(|(_, height)| *height);
+        heights.fold(0.0, f64::max)
+    }
+
     pub fn height(&self) -> f64 {
         self.tops[self.pages.len()]
     }
@@ -71,6 +79,27 @@ impl Layout {
         let first = ends.partition_point(|next| next - GAP <= top);
         let end = starts.partition_point(|start| *start < bottom);
         first..end.max(first)
+    }
+
+    /// The page that comes next in a window that starts at `top`.
+    pub fn page_after(&self, top: f64) -> Option<usize> {
+        let starts = &self.tops[..self.pages.len()];
+        let next = starts.partition_point(|start| start - GAP <= top + ALIGNED);
+        (next < self.pages.len()).then_some(next)
+    }
+
+    /// The page before the one that is read in a window that starts at `top`
+    /// and has its middle at `middle`.
+    pub fn page_before(&self, top: f64, middle: f64) -> usize {
+        let first = self.page_at(top + ALIGNED + GAP);
+        // If only the end of `first` is in sight, the next one is read.
+        let is_reading_next = self.page_at(middle) > first;
+        let is_aligned = (self.tops[first] - GAP - top).abs() <= ALIGNED;
+        if is_reading_next && !is_aligned {
+            first
+        } else {
+            first.saturating_sub(1)
+        }
     }
 
     /// The page at `y`, or the nearest one above; 0 at the start.
@@ -155,6 +184,33 @@ mod tests {
             assert_eq!(layout.page_at(y), page, "{y}");
         }
         assert_eq!(Layout::new(Vec::new()).page_at(5.0), 0);
+    }
+
+    #[test]
+    fn pages_are_turned_one_by_one() {
+        // They start at 0, 208 and 416, gap included.
+        let layout = Layout::new(vec![(100.0, 200.0); 3]);
+        for (top, next, previous) in [
+            (0.0, Some(1), 0),
+            (90.0, Some(1), 0),
+            (190.0, Some(1), 0),
+            (208.0, Some(2), 0),
+            (207.5, Some(2), 0),
+            (230.0, Some(2), 0),
+            (400.0, Some(2), 1),
+            (416.0, None, 1),
+        ] {
+            assert_eq!(layout.page_after(top), next, "after {top}");
+            let found = layout.page_before(top, top + 100.0);
+            assert_eq!(found, previous, "before {top}");
+        }
+        // Several pages in sight.
+        assert_eq!(layout.page_before(208.0, 500.0), 0);
+        let empty = Layout::new(Vec::new());
+        assert_eq!(
+            (empty.page_after(0.0), empty.page_before(0.0, 9.0)),
+            (None, 0)
+        );
     }
 
     #[test]
