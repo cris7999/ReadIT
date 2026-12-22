@@ -25,6 +25,12 @@ jobs:
       - name: Quality gate
         shell: bash
         run: bash scripts/check.sh
+      - name: Sign with a simulated card
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y softhsm2
+          bash scripts/test_card.sh
 
   speed:
     name: speed
