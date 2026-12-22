@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::ColorImage;
+use readit_core::Password;
 use readit_core::document::Document;
+use readit_core::error::{Error, ErrorKind};
 use readit_core::navigation::Navigator;
 use readit_core::page::Page;
 use readit_render::display_list::{DisplayList, Skipped};
@@ -24,13 +26,22 @@ use crate::view::{Part, Wish};
 /// Most letters of the pages kept to use them again: 130 MB.
 const MAX_KEPT_LETTERS: usize = 4 << 20;
 
-/// What the window asks for. Each kind replaces the one before.
-#[derive(Debug)]
+/// What the window asks for. Each kind replaces the one before. Some have
+/// passwords, which are not for logs.
 enum Order {
+    /// Another password to open the file.
+    Unlock(String),
     Draw(Request),
     /// `None` to stop.
     Search(Option<SearchOrder>),
     Copy(Selection),
+    Protect(Protection),
+}
+
+/// A copy with a password, and where to save it.
+struct Protection {
+    password: String,
+    path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -75,6 +86,12 @@ pub enum Event {
     Read(usize, Arc<PageText>),
     /// The text that was asked for, to copy it.
     Copied(String),
+    /// The file needs a password; `is_retry` if the one given is not right.
+    Locked {
+        is_retry: bool,
+    },
+    /// Whether the copy with a password was saved.
+    Protected(Result<(), String>),
     /// The file cannot be read; nothing else will come.
     Failed(String),
     Drawn(Wish, Result<Drawing, String>),
@@ -107,11 +124,8 @@ impl Worker {
                 notify();
                 listens
             };
-            match Artist::open(&path) {
-                Ok(artist) => artist.work(&order_receiver, tell),
-                Err(problem) => {
-                    tell(Event::Failed(problem));
-                }
+            if let Some(artist) = unlock(&path, &order_receiver, &tell) {
+                artist.work(&order_receiver, tell);
             }
         });
         Self { events, orders }
@@ -128,9 +142,68 @@ impl Worker {
         let _ = self.orders.send(Order::Search(search));
     }
 
+    /// Tries another password.
+    pub fn unlock(&self, password: String) {
+        let _ = self.orders.send(Order::Unlock(password));
+    }
+
+    /// Saves in `path` a copy that needs `password`.
+    pub fn protect(&self, password: String, path: PathBuf) {
+        let _ = self
+            .orders
+            .send(Order::Protect(Protection { password, path }));
+    }
+
     /// Asks for the text chosen.
     pub fn copy(&self, selection: Selection) {
         let _ = self.orders.send(Order::Copy(selection));
+    }
+}
+
+/// Opens a file, with the passwords that the window gives if it needs one.
+/// `None` if it cannot, or if the window is gone.
+fn unlock(path: &Path, orders: &Receiver<Order>, tell: &impl Fn(Event) -> bool) -> Option<Artist> {
+    let mut password = None;
+    loop {
+        let problem = match Artist::open(path, password.as_deref().unwrap_or_default()) {
+            Ok(artist) => return Some(artist),
+            Err(problem) => problem,
+        };
+        let is_retry = password.is_some();
+        let event = match problem {
+            Problem::Locked => Event::Locked { is_retry },
+            Problem::Other(problem) => {
+                tell(Event::Failed(problem));
+                return None;
+            }
+        };
+        if !tell(event) {
+            return None;
+        }
+        password = orders.iter().find_map(|order| match order {
+            Order::Unlock(password) => Some(password),
+            _ => None,
+        });
+        password.as_ref()?;
+    }
+}
+
+/// Why a file does not open.
+enum Problem {
+    /// It needs another password.
+    Locked,
+    Other(String),
+}
+
+impl From<Error> for Problem {
+    fn from(error: Error) -> Self {
+        match error.kind {
+            ErrorKind::PasswordNeeded => Problem::Locked,
+            ErrorKind::UnsupportedEncryption => {
+                Problem::Other("está cifrado de una forma que ReadIT no conoce".into())
+            }
+            _ => Problem::Other(error.to_string()),
+        }
     }
 }
 
@@ -160,19 +233,17 @@ struct Artist {
     unread: VecDeque<usize>,
     read: HashSet<usize>,
     copying: Option<Copying>,
+    protection: Option<Protection>,
     texts: HashMap<usize, Arc<PageText>>,
     /// How many more letters may be kept.
     letters_left: usize,
 }
 
 impl Artist {
-    fn open(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let doc = Document::from_bytes(bytes).map_err(|error| error.to_string())?;
-        if doc.is_encrypted() {
-            return Err("está cifrado, y ReadIT todavía no lee archivos cifrados".into());
-        }
-        let pages = doc.pages().map_err(|error| error.to_string())?;
+    fn open(path: &Path, password: &str) -> Result<Self, Problem> {
+        let bytes = std::fs::read(path).map_err(|error| Problem::Other(error.to_string()))?;
+        let doc = Document::open(bytes, password)?;
+        let pages = doc.pages()?;
         Ok(Self {
             doc,
             navigator: Navigator::new(&pages),
@@ -185,6 +256,7 @@ impl Artist {
             unread: VecDeque::new(),
             read: HashSet::new(),
             copying: None,
+            protection: None,
             texts: HashMap::new(),
             letters_left: MAX_KEPT_LETTERS,
         })
@@ -209,6 +281,8 @@ impl Artist {
             if let Some(wish) = self.pending.pop_front() {
                 self.drawn.push(wish);
                 listens = tell(Event::Drawn(wish, self.draw(wish)));
+            } else if let Some(protection) = self.protection.take() {
+                listens = tell(Event::Protected(self.protect(&protection)));
             } else if let Some(event) = self.use_text() {
                 listens = tell(event);
             }
@@ -219,7 +293,32 @@ impl Artist {
         self.pending.is_empty()
             && self.unread.is_empty()
             && self.copying.is_none()
+            && self.protection.is_none()
             && self.search.is_none()
+    }
+
+    /// Saves a copy with a password. It takes the place of another file only
+    /// when it is whole, and once it is known that it opens.
+    fn protect(&self, Protection { password, path }: &Protection) -> Result<(), String> {
+        let to_text = |error: Error| match error.kind {
+            ErrorKind::PasswordNeeded => "tiene adjuntos cifrados con otra contraseña".into(),
+            _ => format!("una parte del archivo está dañada ({error})"),
+        };
+        let new = Password::new(password).ok_or("la contraseña está vacía")?;
+        let bytes = self.doc.protected(&new).map_err(to_text)?;
+        let copy = Document::open(bytes.clone(), password).map_err(to_text)?;
+        if copy.pages().map_err(to_text)?.len() != self.pages.len() {
+            return Err("la copia no tiene las mismas páginas".into());
+        }
+        let mut unfinished = path.clone().into_os_string();
+        unfinished.push(".part");
+        let saved =
+            std::fs::write(&unfinished, bytes).and_then(|()| std::fs::rename(&unfinished, path));
+        saved.map_err(|error| {
+            // It may not even exist.
+            let _ = std::fs::remove_file(&unfinished);
+            error.to_string()
+        })
     }
 
     /// Does a piece of what needs the text of the pages, which waits for the
@@ -272,6 +371,9 @@ impl Artist {
     fn obey(&mut self, order: Order) {
         match order {
             Order::Draw(request) => self.plan(request),
+            // Only while the file opens.
+            Order::Unlock(_) => {}
+            Order::Protect(protection) => self.protection = Some(protection),
             Order::Search(search) => self.search = search.map(|search| (search, 0)),
             Order::Copy(selection) => {
                 self.copying = Some(Copying {
@@ -531,6 +633,44 @@ mod tests {
                 panic!("should copy");
             };
             assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn a_file_with_a_password_opens_with_it() {
+        let file = TestFile::with_password();
+        let worker = Worker::open(file.path(), || {});
+        assert!(matches!(next(&worker), Event::Locked { is_retry: false }));
+        // What is not a password waits for nothing.
+        ask(&worker, vec![wish(0, 1.0)]);
+        worker.unlock("no es".into());
+        assert!(matches!(next(&worker), Event::Locked { is_retry: true }));
+        worker.unlock("dueño".into());
+        let Event::Opened(sizes) = next(&worker) else {
+            panic!("should open");
+        };
+        assert_eq!(sizes, [(100.0, 200.0)]);
+        // The window may close without giving any.
+        let worker = Worker::open(file.path(), || {});
+        assert!(matches!(next(&worker), Event::Locked { .. }));
+    }
+
+    #[test]
+    fn a_copy_with_a_password_is_saved_whole_or_not_at_all() {
+        let file = TestFile::with_guide();
+        let worker = Worker::open(file.path(), || {});
+        assert!(matches!(next(&worker), Event::Opened(_)));
+        assert!(matches!(next(&worker), Event::Outline(_)));
+        let copy = TestFile::new(b"what was there before");
+        worker.protect("clave".into(), copy.path());
+        assert!(matches!(next(&worker), Event::Protected(Ok(()))));
+        let bytes = std::fs::read(copy.path()).expect("the copy");
+        assert!(Document::from_bytes(bytes.clone()).is_err());
+        let doc = Document::open(bytes, "clave").expect("should open");
+        assert_eq!(doc.pages().expect("pages").len(), 6);
+        for (password, path) in [("a", "/definitely/not/here.pdf".into()), ("", copy.path())] {
+            worker.protect(password.into(), path);
+            assert!(matches!(next(&worker), Event::Protected(Err(_))));
         }
     }
 

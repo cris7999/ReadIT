@@ -32,6 +32,8 @@ pub enum Command {
     Thumbnails,
     Outline,
     FullScreen,
+    /// To save a copy with a password.
+    Protect,
     /// Leaves the search, the text chosen or the full screen.
     Leave,
     Help,

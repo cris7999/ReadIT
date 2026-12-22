@@ -72,6 +72,11 @@ impl TestFile {
         Self::new(&pdf(&objects))
     }
 
+    /// A page of 100 × 200 points that opens with `abrir` or with `dueño`.
+    pub fn with_password() -> Self {
+        Self::new(include_bytes!("../../readit-core/assets/test/aes_256.pdf"))
+    }
+
     pub fn path(&self) -> PathBuf {
         self.0.clone()
     }

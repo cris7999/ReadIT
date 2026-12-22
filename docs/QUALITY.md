@@ -139,6 +139,22 @@ que `readit` todavía no lee: 4 cifrados y 5 con otras partes dañadas.
 Para probar la reconstrucción de la `xref` se quita además el `startxref` a los
 1093 archivos que coinciden: todos dan las mismas páginas que con su `xref`.
 
+### Contraseñas
+
+Los archivos cifrados de los tests los hace qpdf (`scripts/make_test_encrypted.py`),
+para no comprobar ReadIT solo contra sí mismo. El 2026-12-22 se protegieron además
+los PDF de prueba que se abren, y las copias se abrieron con qpdf y con PDFium:
+
+- **PDFium:** en 1092 de 1101 archivos dibuja la página 1 exactamente igual que en el
+  original. De los otros 9, 5 no los abre ni en el original, en 3 no dibuja siempre lo
+  mismo (`issue14438`, `issue18099_reduced`, `pattern_text_non_embedded_font`), y en
+  `issue19800`, con dos forms que se llaman uno al otro sin fin, cambian 107 puntos sin
+  que cambie ningún objeto. Faltaron 3 que tarda demasiado en dibujar.
+- **qpdf:** ninguna copia de un archivo sin avisos los tiene.
+
+Si una parte del archivo está dañada y no se puede leer, no se guarda la copia y se
+avisa, en vez de perderla: pasa en 8 archivos.
+
 ### Dibujo, comparado con PDFium
 
 Se dibuja la página 1 de cada archivo a 72 ppp con `readit render` y con PDFium

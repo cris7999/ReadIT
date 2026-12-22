@@ -91,4 +91,9 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Detail** | Con mucho zoom, el trozo de la página que se ve, dibujado aparte para que sea nítido. |
 | **Goal / spot** | Lo mismo que *target* y *place*, pero en los puntos de la página tal como se ve en la ventana. |
 | **Match** | Cada vez que aparece lo que se busca. |
+| **Lock** | Lo que cierra un archivo cifrado: con la contraseña correcta da la clave, y con otra no. |
+| **Decryptor / Encryptor** | Lo que descifra un archivo que se abre, y lo que cifra una copia nueva. |
+| **User / owner password** | Las dos contraseñas que puede tener un PDF. ReadIT abre con cualquiera, y pone la misma en las dos. |
+| **Partial** | Archivo del que solo están cifrados los adjuntos: se lee sin contraseña. |
+| **Protected copy** | Copia cifrada con AES-256 que guarda el menú; el original no cambia. |
 | **Selection** | El texto elegido, entre dos lugares que están entre letras, quizá de páginas distintas. |

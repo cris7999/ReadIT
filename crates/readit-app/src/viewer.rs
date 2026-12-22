@@ -1,15 +1,16 @@
 //! The window: a bar with the controls, the thumbnails and the document.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui::{
-    self, Align, Align2, Area, CentralPanel, Color32, Context, FontId, Frame, Grid, Id, Key,
-    Layout as Direction, Margin, Modal, Modifiers, Order, Panel, Pos2, Rect, RichText, Stroke,
-    TextEdit, Ui, UiBuilder, Vec2, ViewportCommand,
+    self, Align, Align2, Area, Button, CentralPanel, Color32, Context, FontId, Frame, Grid, Id,
+    Key, Layout as Direction, Margin, Modal, Modifiers, Order, Panel, Popup, Pos2, Rect, RichText,
+    Stroke, TextEdit, Ui, UiBuilder, Vec2, ViewportCommand,
 };
 
 use crate::command::{Command, HELP, command};
+use crate::dialogs::{Answer, Lock, Notice, Protect, centered, main_button};
 use crate::icon::{self, BUTTON, Icon};
 use crate::layout::Layout;
 use crate::open_file::{ACTUAL_SIZE, OpenFile, Zoom, canvas};
@@ -26,6 +27,12 @@ pub struct Viewer {
     state: State,
     /// Where the dialog to choose a file leaves it, while it is open.
     dialog: Option<Receiver<Option<PathBuf>>>,
+    /// The file in the window.
+    path: PathBuf,
+    protect: Option<Protect>,
+    /// The password of the copy, and the dialog to choose where to save it.
+    saving: Option<(String, Receiver<Option<PathBuf>>)>,
+    notice: Option<Notice>,
     shows_side: bool,
     side: Side,
     /// The field to search must take the keyboard in the next frame.
@@ -64,6 +71,8 @@ enum State {
     #[default]
     Empty,
     Opening(String, Worker),
+    /// It needs a password.
+    Locked(String, Worker, Lock),
     Open(Box<OpenFile>),
     Failed(String),
 }
@@ -84,13 +93,18 @@ impl Viewer {
         let name = name.to_string_lossy().into_owned();
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} – ReadIT")));
         let ctx = ctx.clone();
+        self.path.clone_from(&path);
         let worker = Worker::open(path, move || ctx.request_repaint());
         self.state = State::Opening(name, worker);
+        // They were about the file that is gone.
+        self.protect = None;
+        self.saving = None;
         self.page_field = PageField::Idle;
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
         self.receive_file(ui.ctx());
+        self.receive_copy();
         self.receive_events(ui.ctx());
         self.receive_keys(ui);
         if !self.is_full_screen {
@@ -107,6 +121,8 @@ impl Viewer {
         if self.shows_help {
             self.show_help(ui.ctx());
         }
+        self.show_protect(ui.ctx());
+        self.show_notice(ui.ctx(), document.response.rect);
         show_drop_hint(ui);
     }
 
@@ -127,20 +143,25 @@ impl Viewer {
     }
 
     fn receive_events(&mut self, ctx: &Context) {
-        if let State::Opening(name, worker) = &self.state {
-            match worker.events.try_recv() {
+        self.state = match std::mem::take(&mut self.state) {
+            State::Opening(name, worker) => match worker.events.try_recv() {
                 Ok(Event::Opened(pages)) => {
-                    let State::Opening(_, worker) = std::mem::take(&mut self.state) else {
-                        return;
-                    };
-                    self.state = State::Open(Box::new(OpenFile::new(worker, Layout::new(pages))));
+                    State::Open(Box::new(OpenFile::new(worker, Layout::new(pages))))
+                }
+                Ok(Event::Locked { is_retry }) => {
+                    let mut lock = Lock::default();
+                    if is_retry {
+                        lock.reject();
+                    }
+                    State::Locked(name, worker, lock)
                 }
                 Ok(Event::Failed(problem)) => {
-                    self.state = State::Failed(format!("No se puede abrir {name}: {problem}"));
+                    State::Failed(format!("No se puede abrir {name}: {problem}"))
                 }
-                _ => {}
-            }
-        }
+                _ => State::Opening(name, worker),
+            },
+            state => state,
+        };
         if let State::Open(file) = &mut self.state {
             file.receive_events(ctx);
         }
@@ -169,18 +190,29 @@ impl Viewer {
             Command::Outline => self.toggle_side(Side::Outline),
             Command::Search => self.open_search(),
             Command::FullScreen => self.set_full_screen(!self.is_full_screen, ctx),
-            Command::Leave if self.shows_help => self.shows_help = false,
-            Command::Leave => {
-                if !self.close_search() && !self.clear_selection() {
-                    self.set_full_screen(false, ctx);
+            Command::Protect => {
+                if matches!(self.state, State::Open(_)) {
+                    self.protect = Some(Protect::default());
                 }
             }
+            Command::Leave => self.leave(ctx),
             Command::Help => self.shows_help = !self.shows_help,
             _ => {
                 if let State::Open(file) = &mut self.state {
                     file.run(command);
                 }
             }
+        }
+    }
+
+    /// Closes what was opened last, one thing each time.
+    fn leave(&mut self, ctx: &Context) {
+        if self.shows_help {
+            self.shows_help = false;
+        } else if self.protect.is_some() {
+            self.protect = None;
+        } else if !self.close_search() && !self.clear_selection() {
+            self.set_full_screen(false, ctx);
         }
     }
 
@@ -351,9 +383,9 @@ impl Viewer {
 
     /// How to see the document, from the right.
     fn show_right(&self, ui: &mut Ui) -> Option<Command> {
-        let help = control(ui, Command::Help, self.shows_help);
+        let menu = show_menu(ui, matches!(self.state, State::Open(_)));
         let State::Open(file) = &self.state else {
-            return help;
+            return menu;
         };
         let asked = [
             (Command::FullScreen, self.is_full_screen),
@@ -365,7 +397,7 @@ impl Viewer {
         if let Some(missing) = file.missing() {
             show_warning(ui, &format!("Sin dibujar todavía: {missing}"));
         }
-        asked.into_iter().flatten().next().or(help)
+        asked.into_iter().flatten().next().or(menu)
     }
 
     fn show_document(&mut self, ui: &mut Ui) {
@@ -378,10 +410,66 @@ impl Viewer {
             State::Opening(name, _) => {
                 ui.centered_and_justified(|ui| ui.label(format!("Abriendo {name}…")));
             }
+            State::Locked(name, _, lock) => {
+                if let Some(password) = lock.show(ui, name) {
+                    self.unlock(password);
+                }
+            }
             State::Open(file) => file.show(ui),
         }
         if wants_file {
             self.run(Command::Open, ui.ctx());
+        }
+    }
+
+    fn unlock(&mut self, password: String) {
+        self.state = match std::mem::take(&mut self.state) {
+            State::Locked(name, worker, _) => {
+                worker.unlock(password);
+                State::Opening(name, worker)
+            }
+            state => state,
+        };
+    }
+
+    /// Asks for the password of a copy, and then where to save it.
+    fn show_protect(&mut self, ctx: &Context) {
+        let answer = self.protect.as_mut().and_then(|protect| protect.show(ctx));
+        let Some(answer) = answer else {
+            return;
+        };
+        self.protect = None;
+        if let Answer::Password(password) = answer {
+            let dialog = choose_copy(&self.path, ctx.clone());
+            self.saving = Some((password, dialog));
+        }
+    }
+
+    /// Saves the copy once its place is chosen.
+    fn receive_copy(&mut self) {
+        let Some((password, dialog)) = self.saving.take() else {
+            return;
+        };
+        match (dialog.try_recv(), &mut self.state) {
+            (Ok(Some(path)), State::Open(file)) => file.protect(password, path),
+            (Err(TryRecvError::Empty), _) => self.saving = Some((password, dialog)),
+            // The user does not want it any more.
+            _ => {}
+        }
+    }
+
+    fn show_notice(&mut self, ctx: &Context, window: Rect) {
+        if let State::Open(file) = &mut self.state
+            && let Some(news) = file.news.take()
+        {
+            self.notice = Some(Notice::new(news));
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.show(ctx, window))
+        {
+            self.notice = None;
         }
     }
 
@@ -426,11 +514,36 @@ fn control(ui: &mut Ui, command: Command, is_on: bool) -> Option<Command> {
         Command::FitWidth => (Icon::FitWidth, "Ajustar al ancho (Ctrl+2)"),
         Command::FitPage => (Icon::FitPage, "Página entera (Ctrl+0)"),
         Command::FullScreen => (Icon::FullScreen, "Pantalla completa (F11)"),
-        _ => (Icon::Help, "Ayuda (F1)"),
+        _ => (Icon::Menu, "Más opciones"),
     };
     icon::button(ui, icon, tip, is_on)
         .clicked()
         .then_some(command)
+}
+
+/// What is used less, in a menu. What the user chose.
+fn show_menu(ui: &mut Ui, has_file: bool) -> Option<Command> {
+    let button = icon::button(ui, Icon::Menu, "Más opciones", false);
+    let menu = Popup::menu(&button).show(|ui| {
+        ui.set_min_width(230.0);
+        let item = |ui: &mut Ui, text: &str, keys: &str, command: Command, is_possible: bool| {
+            let button = Button::new(text).shortcut_text(keys);
+            let is_chosen = ui.add_enabled(is_possible, button).clicked();
+            is_chosen.then_some(command)
+        };
+        let open = item(ui, "Abrir…", "Ctrl+O", Command::Open, true);
+        let protect = item(
+            ui,
+            "Proteger con contraseña…",
+            "",
+            Command::Protect,
+            has_file,
+        );
+        ui.separator();
+        let help = item(ui, "Teclas", "F1", Command::Help, true);
+        open.or(protect).or(help)
+    });
+    menu.and_then(|menu| menu.inner)
 }
 
 /// Lets the user choose what the panel shows.
@@ -553,44 +666,52 @@ fn written_page(text: &str, count: usize) -> Option<usize> {
     Some(number.clamp(1, count.max(1)) - 1)
 }
 
-/// Asks for a file in another thread, so that the window keeps drawing.
 fn choose_file(ctx: Context) -> Receiver<Option<PathBuf>> {
+    let dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf", "PDF"]);
+    in_a_thread(ctx, || dialog.pick_file())
+}
+
+/// Asks for a file in another thread, so that the window keeps drawing.
+fn in_a_thread(
+    ctx: Context,
+    ask: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+) -> Receiver<Option<PathBuf>> {
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
-        let dialog = rfd::FileDialog::new().add_filter("PDF", &["pdf", "PDF"]);
         // The window may be gone by now.
-        let _ = sender.send(dialog.pick_file());
+        let _ = sender.send(ask());
         ctx.request_repaint();
     });
     receiver
 }
 
+/// Asks where to save the copy of `original` with a password.
+fn choose_copy(original: &Path, ctx: Context) -> Receiver<Option<PathBuf>> {
+    let name = original.file_stem().unwrap_or_default().to_string_lossy();
+    let mut dialog = rfd::FileDialog::new()
+        .add_filter("PDF", &["pdf", "PDF"])
+        .set_file_name(format!("{name} protegido.pdf"));
+    if let Some(folder) = original.parent() {
+        dialog = dialog.set_directory(folder);
+    }
+    in_a_thread(ctx, move || {
+        let path = dialog.save_file()?;
+        let has_extension = path.extension().is_some();
+        Some(if has_extension {
+            path
+        } else {
+            path.with_extension("pdf")
+        })
+    })
+}
+
 /// The window without a document. Whether the user wants to choose one.
 fn show_welcome(ui: &mut Ui, text: &str) -> bool {
-    let center = ui.max_rect().center();
-    let stroke = Stroke::new(2.0, ui.visuals().text_color().gamma_multiply(0.6));
-    icon::sheet(ui.painter(), center - Vec2::new(0.0, 76.0), 76.0, stroke);
-    let area = Rect::from_center_size(
-        center + Vec2::new(0.0, 40.0),
-        Vec2::new(ui.available_width().min(460.0), 110.0),
-    );
-    let content = UiBuilder::new()
-        .max_rect(area)
-        .layout(Direction::top_down(Align::Center));
-    let button = ui.scope_builder(content, |ui| {
+    centered(ui, 110.0, |ui| {
         ui.label(RichText::new(text).size(15.0));
         ui.add_space(10.0);
-        let accent = ui.visuals().selection.stroke.color;
-        let text = RichText::new("Abrir PDF")
-            .size(14.0)
-            .color(ui.visuals().panel_fill);
-        ui.add(
-            egui::Button::new(text)
-                .fill(accent)
-                .min_size(Vec2::new(120.0, 34.0)),
-        )
-    });
-    button.inner.clicked()
+        main_button(ui, "Abrir PDF").clicked()
+    })
 }
 
 /// What the document has and is not shown, without calling for attention.
@@ -744,6 +865,39 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.copied.take()
+        }
+
+        /// Clicks on what says `text`, once it is seen.
+        fn click_text(&mut self, text: &str) {
+            let place = |window: &Self| {
+                window.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(shown) if shown.galley.text() == text => {
+                        Some(shown.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+            };
+            self.wait(|window| place(window).is_some());
+            // It may still be moving to its place.
+            self.frame(Vec::new());
+            let place = place(self).expect("still there");
+            self.drag(place, place);
+        }
+
+        fn write(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.into())]);
+        }
+
+        /// Presses a key, whatever the window shows.
+        fn tap(&mut self, key: Key) {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: NONE,
+            }]);
+            self.frame(Vec::new());
         }
 
         /// Every way to fit the pages, without waiting for drawings.
@@ -951,6 +1105,7 @@ mod tests {
         window.frame(vec![egui::Event::Text("3".into())]);
         window.press(NONE, Key::Enter);
         window.click(Pos2::new(692.0 - BUTTON / 2.0, y));
+        window.click_text("Teclas");
         assert!(window.viewer.shows_help);
         window.press(NONE, Key::Escape);
         assert!(!window.viewer.shows_help);
@@ -1111,6 +1266,56 @@ mod tests {
         window.frame(vec![egui::Event::ModifiersChanged(Modifiers::SHIFT)]);
         window.click(window.place(2, 95.0, 192.0));
         assert_eq!(window.copy().as_deref(), Some("tres Canción"));
+    }
+
+    #[test]
+    fn a_file_with_a_password_asks_for_it() {
+        let file = TestFile::with_password();
+        let mut window = Window::open(&file);
+        window.wait(|window| window.text().contains("está protegido con contraseña"));
+        // The field has the keyboard, and shows nothing of what is written.
+        window.frame(Vec::new());
+        window.write("no es");
+        assert!(!window.text().contains("no es"), "{}", window.text());
+        window.tap(Key::Enter);
+        window.wait(|window| window.text().contains("Esa contraseña no es"));
+        window.write("abrir");
+        window.click_text("Abrir");
+        window.wait(Window::is_drawn);
+        assert_eq!(window.file().layout.page_count(), 1);
+    }
+
+    #[test]
+    fn a_copy_with_a_password_is_asked_in_the_menu() {
+        let mut window = Window::drawn(&TestFile::with_pages(2));
+        window.click(Pos2::new(692.0 - BUTTON / 2.0, BAR / 2.0));
+        window.click_text("Proteger con contraseña…");
+        window.wait(|window| window.text().contains("Si la olvidas"));
+        window.write("uno");
+        window.tap(Key::Enter);
+        window.write("dos");
+        window.frame(Vec::new());
+        assert!(
+            window.text().contains("no son iguales"),
+            "{}",
+            window.text()
+        );
+        window.tap(Key::Enter);
+        assert!(window.viewer.protect.is_some());
+        window.tap(Key::Escape);
+        window.tap(Key::Escape);
+        assert!(window.viewer.protect.is_none());
+        // The dialog of the system cannot be used here.
+        let copy = TestFile::new(b"");
+        let (sender, receiver) = channel();
+        window.viewer.saving = Some(("clave".into(), receiver));
+        window.frame(Vec::new());
+        assert!(window.viewer.saving.is_some());
+        sender.send(Some(copy.path())).expect("somebody waits");
+        window.wait(|window| window.text().contains("Copia protegida guardada"));
+        let bytes = std::fs::read(copy.path()).expect("the copy");
+        let copy = readit_core::document::Document::open(bytes, "clave");
+        assert_eq!(copy.expect("opens").pages().expect("pages").len(), 2);
     }
 
     #[test]

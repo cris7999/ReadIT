@@ -4,6 +4,7 @@ mod selecting;
 mod side;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -68,6 +69,8 @@ pub struct OpenFile {
     /// Of the pages in sight, once they are read.
     texts: HashMap<usize, Arc<PageText>>,
     pub selection: Option<Selection>,
+    /// What the user must know of what was done.
+    pub news: Option<String>,
     /// The pointer is choosing text.
     is_selecting: bool,
     /// The thumbnails in sight in this frame.
@@ -97,6 +100,7 @@ impl OpenFile {
             drawings: Drawings::default(),
             texts: HashMap::new(),
             selection: None,
+            news: None,
             is_selecting: false,
             thumbnail_wishes: Vec::new(),
             marked_page: None,
@@ -113,13 +117,19 @@ impl OpenFile {
                     self.texts.insert(page, text);
                 }
                 Event::Copied(text) => ctx.copy_text(text),
+                Event::Protected(result) => {
+                    self.news = Some(match result {
+                        Ok(()) => "Copia protegida guardada".into(),
+                        Err(problem) => format!("No se ha guardado la copia: {problem}"),
+                    });
+                }
                 Event::Searched(id, page, matches) => {
                     if let Some(search) = &mut self.search {
                         finds_first |= search.receive(id, page, matches);
                     }
                 }
                 // Only while the file opens.
-                Event::Opened(_) | Event::Failed(_) => {}
+                Event::Opened(_) | Event::Locked { .. } | Event::Failed(_) => {}
             }
         }
         if finds_first {
@@ -205,6 +215,12 @@ impl OpenFile {
                 y: place.y * zoom,
             });
         }
+    }
+
+    /// Saves a copy that needs a password.
+    pub fn protect(&mut self, password: String, path: PathBuf) {
+        self.news = Some("Guardando la copia protegida…".into());
+        self.worker.protect(password, path);
     }
 
     /// Opens the search, if it is not.
@@ -316,6 +332,7 @@ impl OpenFile {
             | Command::Thumbnails
             | Command::Outline
             | Command::FullScreen
+            | Command::Protect
             | Command::Leave
             | Command::Help => {}
         }

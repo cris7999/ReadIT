@@ -1,8 +1,6 @@
 //! The icons of the buttons, drawn with lines so that they are sharp in any
 //! screen.
 
-use std::f32::consts::TAU;
-
 use eframe::egui::{
     Painter, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
@@ -28,7 +26,7 @@ pub enum Icon {
     FitWidth,
     FitPage,
     FullScreen,
-    Help,
+    Menu,
     Warning,
 }
 
@@ -116,14 +114,10 @@ pub fn draw(painter: &Painter, icon: Icon, area: Rect, stroke: Stroke) {
             line(&[(14.0, 10.0), (14.0, 14.0), (10.0, 14.0)]);
             line(&[(6.0, 14.0), (2.0, 14.0), (2.0, 10.0)]);
         }
-        Icon::Help => {
-            let arc = (0..=12).map(|step| {
-                let turn = TAU * (0.5 + step as f32 / 12.0 * 0.62);
-                (8.0 + 3.5 * turn.cos(), 5.5 + 3.5 * turn.sin())
-            });
-            let mark: Vec<(f32, f32)> = arc.chain([(8.0, 10.5)]).collect();
-            line(&mark);
-            painter.circle_filled(at((8.0, 13.8)), unit, stroke.color);
+        Icon::Menu => {
+            for y in [2.5, 8.0, 13.5] {
+                painter.circle_filled(at((8.0, y)), 1.4 * unit, stroke.color);
+            }
         }
         Icon::Warning => {
             line(&[(8.0, 2.0), (15.0, 14.0), (1.0, 14.0), (8.0, 2.0)]);

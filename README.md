@@ -5,7 +5,8 @@ en Windows y Linux.
 
 > Estado: **M5 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
 > y se maneja con el teclado o con el ratón, con miniaturas, índice, enlaces,
-> búsqueda, copia de texto y pantalla completa.
+> búsqueda, copia de texto y pantalla completa. Abre archivos con contraseña y
+> guarda copias cifradas.
 > En marcha: M6, el rendimiento.
 
 ## Arquitectura
@@ -36,8 +37,10 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
 
 ## Pendiente
 
-- **PDF cifrados:** leerlos y descifrarlos (`/Encrypt`, con contraseña o con la
-  contraseña vacía). Hoy `readit` solo avisa de que el archivo está cifrado.
+- **PDF con contraseña:** `readit`, en la terminal, no la pide: solo abre los que
+  no la necesitan. No se leen los cifrados con un certificado. Los permisos
+  (no imprimir, no copiar) no se aplican.
+- **Firmar PDF** desde el menú.
 - **Dibujo:** patrones, sombreados, modos de fusión, máscaras y colores exactos
   (tintas planas, funciones de transferencia, perfiles ICC). Hoy `readit render` avisa de
   lo que falta en cada página.
@@ -118,8 +121,8 @@ Lee tablas `xref` clásicas, *cross-reference streams* y *object streams*
 (PDF 1.5+), archivos con actualizaciones incrementales e híbridos
 (`/XRefStm`), los filtros FlateDecode y LZW (con predictores PNG y TIFF), RunLength,
 ASCIIHex y ASCII85, e imágenes JPEG, JPEG 2000, JBIG2 y de fax (CCITT). Si la `xref` está rota, la reconstruye buscando los objetos por todo el
-archivo. Todavía no
-descifra PDFs cifrados: lo indica y no muestra sus metadatos.
+archivo. Descifra
+los PDF con contraseña de cualquier época (RC4, AES-128 y AES-256).
 
 ```sh
 cargo run --release -p readit-cli -- render documento.pdf 1 pagina.png 150
