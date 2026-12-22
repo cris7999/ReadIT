@@ -13,6 +13,7 @@ use crate::color::ColorSpace;
 use crate::dict::{entry, number_array, sub_dictionary};
 use crate::font::Font;
 use crate::geometry::Matrix;
+use crate::image::Image;
 use crate::layers::Layers;
 
 /// Read once, before the content that uses them.
@@ -90,7 +91,9 @@ fn named<T>(category: &Dictionary, read: impl Fn(&Object) -> Option<T>) -> HashM
 #[derive(Clone)]
 pub(crate) enum XObject {
     Form(Rc<Form>),
-    Image,
+    Image(Image),
+    /// An image that cannot be read.
+    BrokenImage,
     /// Missing, broken, hidden or of an unknown kind: draws nothing.
     Nothing,
 }
@@ -106,7 +109,15 @@ pub(crate) struct Form {
 }
 
 impl XObject {
-    pub(crate) fn read(doc: &Document, layers: &Layers, id: ObjectId) -> Self {
+    /// The object `id`. An image may use the `resources` of the content that
+    /// draws it, and has at most `limit` samples.
+    pub(crate) fn read(
+        doc: &Document,
+        layers: &Layers,
+        id: ObjectId,
+        resources: &Resources,
+        limit: usize,
+    ) -> Self {
         let Ok(Some(stream)) = doc.stream(&Object::Reference(id)) else {
             return XObject::Nothing;
         };
@@ -115,7 +126,10 @@ impl XObject {
             return XObject::Nothing;
         }
         match entry(doc, &stream.dict, "Subtype") {
-            Object::Name(name) if name.as_bytes() == b"Image" => XObject::Image,
+            Object::Name(name) if name.as_bytes() == b"Image" => {
+                Image::read(doc, &stream, resources, limit)
+                    .map_or(XObject::BrokenImage, XObject::Image)
+            }
             Object::Name(name) if name.as_bytes() == b"Form" => Form::read(doc, layers, &stream)
                 .map_or(XObject::Nothing, |form| XObject::Form(Rc::new(form))),
             _ => XObject::Nothing,

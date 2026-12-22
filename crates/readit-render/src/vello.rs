@@ -1,15 +1,23 @@
 //! The rasterizer that draws with `vello_cpu`.
 
+mod pictures;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect, Shape as _, Stroke};
-use vello_cpu::peniko::{Fill, ImageAlphaType};
-use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, ResetOptions, Resources, TargetInit};
+use vello_cpu::peniko::{Fill, ImageAlphaType, ImageSampler};
+use vello_cpu::{
+    ImageSource, Pixmap, RasterizerSettings, RenderContext, ResetOptions, Resources, TargetInit,
+};
 
 use crate::display_list::{
     Color, DisplayList, FillRule, Item, LineCap, LineJoin, Shape, StrokeStyle,
 };
 use crate::geometry::{Matrix, Path, Point, Segment};
 use crate::rasterizer::{Image, ImageTooLarge, Rasterizer, image_size};
+use crate::vello::pictures::{PixmapKey, Place, Source};
 
 /// Lines are never thinner than this, in pixels, so that they do not fade
 /// away when the page is small.
@@ -24,6 +32,9 @@ const MAX_DASHES: f64 = 1e6;
 const MAX_COORDINATE: f64 = 1e9;
 /// Strokes stretched more than this times are flat, and not drawn.
 const MAX_STRETCH: f64 = 1e4;
+
+/// Most pixels of the pictures of a page, each at the size it is drawn: 1 GB.
+const MAX_PICTURE_PIXELS: usize = 256 << 20;
 
 /// Keeps its threads and memory from one page to the next.
 #[derive(Default)]
@@ -46,6 +57,8 @@ impl Rasterizer for VelloCpu {
             context,
             page: Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]),
             dashes_left: MAX_DASHES,
+            pixels_left: MAX_PICTURE_PIXELS,
+            pixmaps: HashMap::new(),
         };
         for item in &list.items {
             painter.draw(item);
@@ -71,9 +84,50 @@ struct Painter<'a> {
     /// From the page to the pixels.
     page: Matrix,
     dashes_left: f64,
+    /// How many more pixels pictures may take.
+    pixels_left: usize,
+    /// The pictures of this page, ready to be painted.
+    pixmaps: HashMap<PixmapKey, Arc<Pixmap>>,
 }
 
 impl Painter<'_> {
+    fn picture(&mut self, source: Source, transform: &Matrix, alpha: f32) {
+        let Some(place) = Place::new(&transform.then(&self.page), source.size()) else {
+            return;
+        };
+        let bounds = place.outline.bounding_box();
+        let (width, height) = (self.context.width(), self.context.height());
+        if !bounds.overlaps(Rect::new(0.0, 0.0, width.into(), height.into())) {
+            return;
+        }
+        let (width, height) = place.size;
+        let key = (source.key(), width, height);
+        let known = self.pixmaps.get(&key).cloned();
+        let pixmap = known.or_else(|| {
+            let pixels = usize::from(width) * usize::from(height);
+            self.pixels_left = self.pixels_left.checked_sub(pixels)?;
+            let pixmap = Arc::new(source.pixmap(width, height));
+            self.pixmaps.insert(key, pixmap.clone());
+            Some(pixmap)
+        });
+        let Some(pixmap) = pixmap else {
+            return;
+        };
+        self.context.reset_transform();
+        self.context.set_fill_rule(Fill::NonZero);
+        self.context.set_paint(vello_cpu::Image {
+            image: ImageSource::Pixmap(pixmap),
+            sampler: ImageSampler {
+                quality: place.quality,
+                alpha,
+                ..ImageSampler::default()
+            },
+        });
+        self.context.set_paint_transform(place.pixels);
+        self.context.fill_path(&place.outline);
+        self.context.reset_paint_transform();
+    }
+
     fn draw(&mut self, item: &Item) {
         match item {
             Item::Fill { shape, rule, color } => {
@@ -91,6 +145,16 @@ impl Painter<'_> {
                 style,
                 color,
             } => self.stroke(shape, style, *color),
+            Item::Picture {
+                picture,
+                transform,
+                alpha,
+            } => self.picture(Source::Picture(picture), transform, *alpha),
+            Item::Stencil {
+                stencil,
+                transform,
+                color,
+            } => self.picture(Source::Stencil(stencil, *color), transform, 1.0),
             Item::Clip { shape, rule } => {
                 let outline = self.outline(shape, *rule);
                 self.context.push_clip_path(&outline);
@@ -304,12 +368,12 @@ fn path_length(path: &Path) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::*;
     use crate::display_list::{Color, FillRule, Item, LineCap, Shape, StrokeStyle};
     use crate::geometry::{Matrix, Path, Point};
+    use crate::picture::{Colors, Picture, Raster};
 
     fn page(items: Vec<Item>) -> DisplayList {
         DisplayList {
@@ -781,5 +845,121 @@ mod tests {
         });
         let image = render(vec![fill(moon, BLACK)], 1.0);
         assert_eq!(pixel(&image, 10, 5), BLACK_PIXEL);
+    }
+
+    fn picture(size: (usize, usize), rgb: Vec<u8>, alpha: Option<Vec<u8>>) -> Arc<Picture> {
+        let raster = Raster::new(size.0, size.1, rgb).expect("whole pixels");
+        Arc::new(Picture {
+            colors: Colors::Rgb(raster),
+            alpha: alpha.map(|bytes| Raster::new(size.0, size.1, bytes).expect("whole pixels")),
+        })
+    }
+
+    fn show(picture: Arc<Picture>, transform: [f64; 6], alpha: f32) -> Item {
+        Item::Picture {
+            picture,
+            transform: Matrix(transform),
+            alpha,
+        }
+    }
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+
+    #[test]
+    fn pictures_go_where_they_should_in_any_direction() {
+        let halves = picture((2, 1), [RED, BLUE].concat(), None);
+        let draw = |transform| render(vec![show(halves.clone(), transform, 1.0)], 2.0);
+        let image = draw([10.0, 0.0, 0.0, 4.0, 5.0, 3.0]);
+        assert_eq!(pixel(&image, 10, 6), RED);
+        assert_eq!(pixel(&image, 29, 13), BLUE);
+        for (x, y) in [(9, 6), (30, 6), (10, 5), (10, 14)] {
+            assert_eq!(pixel(&image, x, y), WHITE_PIXEL, "{x},{y}");
+        }
+        // Mirrored, and turned with the left side up.
+        let image = draw([-10.0, 0.0, 0.0, 4.0, 15.0, 3.0]);
+        assert_eq!((pixel(&image, 10, 6), pixel(&image, 29, 6)), (BLUE, RED));
+        let image = draw([0.0, 8.0, -4.0, 0.0, 10.0, 1.0]);
+        assert_eq!((pixel(&image, 12, 2), pixel(&image, 19, 17)), (RED, BLUE));
+        assert_eq!(pixel(&image, 11, 2), WHITE_PIXEL);
+    }
+
+    #[test]
+    fn pictures_mix_with_what_is_below() {
+        let see_through = picture((2, 1), [RED, BLUE].concat(), Some(vec![0, 51]));
+        let whole = [20.0, 0.0, 0.0, 10.0, 0.0, 0.0];
+        let image = render(vec![show(see_through, whole, 1.0)], 1.0);
+        assert_eq!(pixel(&image, 0, 0), WHITE_PIXEL);
+        assert_near(pixel(&image, 19, 9), [204, 204, 255]);
+        let opaque = picture((1, 1), RED.to_vec(), None);
+        let image = render(vec![show(opaque, whole, 0.2)], 1.0);
+        assert_near(pixel(&image, 5, 5), [255, 204, 204]);
+    }
+
+    #[test]
+    fn small_pictures_average_their_detail() {
+        // Black and white columns, ten for each pixel.
+        let stripes = (0..200 * 3).map(|i| if i / 3 % 2 == 0 { 0 } else { 255 });
+        let stripes = picture((200, 1), stripes.collect(), None);
+        let image = render(
+            vec![show(stripes, [20.0, 0.0, 0.0, 10.0, 0.0, 0.0], 1.0)],
+            1.0,
+        );
+        for x in 0..20 {
+            assert_near(pixel(&image, x, 5), [128; 3]);
+        }
+    }
+
+    #[test]
+    fn pictures_side_by_side_leave_no_gap() {
+        let black = picture((1, 1), vec![0; 3], None);
+        let strip = |y| show(black.clone(), [20.0, 0.0, 0.0, 2.5, 0.0, y], 1.0);
+        let image = render(vec![strip(0.0), strip(2.5), strip(5.0), strip(7.5)], 1.0);
+        for y in 0..10 {
+            assert_eq!(pixel(&image, 5, y), BLACK_PIXEL, "{y}");
+        }
+        // One that is thinner than a pixel can still be seen.
+        let thin = show(black.clone(), [20.0, 0.0, 0.0, 0.01, 0.0, 4.5], 1.0);
+        let image = render(vec![thin], 1.0);
+        assert_eq!(pixel(&image, 5, 4), BLACK_PIXEL);
+    }
+
+    #[test]
+    fn stencils_paint_with_a_color() {
+        let stencil = Raster::new(2, 1, vec![255, 0]).expect("two pixels");
+        let color = Color {
+            red: 1.0,
+            alpha: 0.2,
+            ..BLACK
+        };
+        let item = Item::Stencil {
+            stencil: Arc::new(stencil),
+            transform: Matrix([20.0, 0.0, 0.0, 10.0, 0.0, 0.0]),
+            color,
+        };
+        let image = render(vec![item], 1.0);
+        assert_near(pixel(&image, 2, 5), [255, 204, 204]);
+        assert_eq!(pixel(&image, 17, 5), WHITE_PIXEL);
+    }
+
+    #[test]
+    fn pictures_of_any_size_can_be_drawn() {
+        let dot = picture((1, 1), RED.to_vec(), None);
+        let long = picture((70_000, 1), vec![0; 210_000], None);
+        for transform in [
+            [1e12, 0.0, 0.0, 1e12, -1e11, -1e11],
+            [0.0, 0.0, 0.0, 0.0, 5.0, 5.0],
+            [1e-9, 1e-9, 1e-9, 1e-9, 5.0, 5.0],
+            [1e300, 1e300, -1e300, 1e300, 0.0, 0.0],
+            [70_000.0, 1.0, -1.0, 9.0, -10.0, 0.0],
+        ] {
+            let items = vec![
+                show(dot.clone(), transform, 1.0),
+                show(long.clone(), transform, 1.0),
+            ];
+            render(items, 1.0);
+        }
+        let image = render(vec![show(dot, [1e6, 0.0, 0.0, 1e6, -1e5, -1e5], 1.0)], 1.0);
+        assert_eq!(pixel(&image, 5, 5), RED);
     }
 }

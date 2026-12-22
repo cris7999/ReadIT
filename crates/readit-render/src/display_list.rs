@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::geometry::{Matrix, Path};
+use crate::picture::{Picture, Raster};
 
 /// The drawing of one page. Coordinates are points, with the origin at the
 /// top left corner of the page as shown and `y` growing downwards.
@@ -33,6 +34,20 @@ pub enum Item {
     Stroke {
         shape: Shape,
         style: Arc<StrokeStyle>,
+        color: Color,
+    },
+    /// An image. `transform` takes a square with sides of 1 and the top left
+    /// corner of the image at the origin to the page.
+    Picture {
+        picture: Arc<Picture>,
+        transform: Matrix,
+        alpha: f32,
+    },
+    /// Paints with one color through an image of its opacity, placed like
+    /// [`Item::Picture`].
+    Stencil {
+        stencil: Arc<Raster<1>>,
+        transform: Matrix,
         color: Color,
     },
     /// Until the matching [`Item::Unclip`], only what falls inside `shape`
@@ -120,6 +135,7 @@ pub enum Skipped {
     Text,
     /// Fonts that are not in the file, shown with similar ones.
     Fonts,
+    /// Images that are broken, too large or in an unknown format.
     Images,
     Shadings,
     Patterns,

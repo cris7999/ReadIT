@@ -8,7 +8,7 @@ use std::sync::Arc;
 use readit_core::content::Content;
 use readit_core::document::Document;
 use readit_core::error::Result;
-use readit_core::object::{Dictionary, Object, ObjectId};
+use readit_core::object::{Dictionary, Object, ObjectId, Stream};
 use readit_core::page::{Page, Rotation};
 
 use crate::color::ColorSpace;
@@ -16,6 +16,7 @@ use crate::dict::{entry, number, number_array};
 use crate::display_list::{Color, DisplayList, FillRule, Item, Shape, Skipped};
 use crate::font::Font;
 use crate::geometry::{Matrix, Path, Point};
+use crate::image::Image;
 use crate::layers::Layers;
 use crate::resources::{FontEntry, Form, Resources, XObject};
 use crate::state::{Side, State};
@@ -530,6 +531,12 @@ impl<'a> Interpreter<'a> {
         operands: &[Object],
         resources: &Resources,
     ) -> bool {
+        if operator == b"BI" {
+            if !self.is_hidden() {
+                self.draw_inline_image(operands, resources);
+            }
+            return true;
+        }
         let [.., Object::Name(name)] = operands else {
             return false;
         };
@@ -553,9 +560,10 @@ impl<'a> Interpreter<'a> {
     }
 
     fn draw_xobject(&mut self, id: ObjectId, resources: &Resources) {
-        match self.xobject(id) {
+        match self.xobject(id, resources) {
             XObject::Form(form) => self.nest(id, |inner| inner.draw_form(&form, resources)),
-            XObject::Image => {
+            XObject::Image(image) => self.draw_image(image),
+            XObject::BrokenImage => {
                 self.skipped.insert(Skipped::Images);
             }
             XObject::Nothing => {}
@@ -563,17 +571,71 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The object `id`, read only the first time.
-    fn xobject(&mut self, id: ObjectId) -> XObject {
+    fn xobject(&mut self, id: ObjectId, resources: &Resources) -> XObject {
         if let Some(known) = self.xobjects.get(&id) {
             return known.clone();
         }
-        let xobject = XObject::read(self.doc, &self.layers, id);
-        if let XObject::Form(form) = &xobject {
-            let resources = form.resources.as_ref().map_or(0, Resources::len);
-            self.spend(resources * FORM_WORK, 0);
-        }
+        let xobject = XObject::read(self.doc, &self.layers, id, resources, self.work_left);
+        let work = match &xobject {
+            XObject::Form(form) => form.resources.as_ref().map_or(0, Resources::len) * FORM_WORK,
+            XObject::Image(image) => image.len(),
+            XObject::BrokenImage | XObject::Nothing => 0,
+        };
+        self.spend(work, 0);
         self.xobjects.insert(id, xobject.clone());
         xobject
+    }
+
+    /// The operator `BI`: an image written in the content.
+    fn draw_inline_image(&mut self, operands: &[Object], resources: &Resources) {
+        let [Object::Dictionary(dict), Object::String(data)] = operands else {
+            return;
+        };
+        let stream = Stream {
+            dict: dict.clone(),
+            data: data.as_bytes().to_vec(),
+        };
+        match Image::read(self.doc, &stream, resources, self.work_left) {
+            Some(image) => {
+                self.spend(image.len(), 0);
+                self.draw_image(image);
+            }
+            None => {
+                self.skipped.insert(Skipped::Images);
+            }
+        }
+    }
+
+    fn draw_image(&mut self, image: Image) {
+        // Images have their top at 1, and the page grows downwards.
+        let transform = Matrix([1.0, 0.0, 0.0, -1.0, 0.0, 1.0]).then(&self.state.matrix);
+        if !transform.is_finite() {
+            return;
+        }
+        match image {
+            Image::Stencil(stencil) => {
+                if let Some(color) = self.visible_color(Side::Fill) {
+                    self.push(Item::Stencil {
+                        stencil,
+                        transform,
+                        color,
+                    });
+                }
+            }
+            Image::Picture {
+                picture,
+                is_approximate,
+            } => {
+                if is_approximate {
+                    self.skipped.insert(Skipped::Colors);
+                }
+                self.push(Item::Picture {
+                    picture,
+                    transform,
+                    alpha: self.state.fill.alpha,
+                });
+            }
+        }
     }
 
     /// Lets `draw` run the content `id`, inside of what is being drawn.
@@ -628,13 +690,11 @@ impl<'a> Interpreter<'a> {
     }
 
     fn skipped_operator(&mut self, operator: &[u8]) -> bool {
-        let skipped = match operator {
-            b"BI" => Skipped::Images,
-            b"sh" => Skipped::Shadings,
-            _ => return false,
-        };
+        if operator != b"sh" {
+            return false;
+        }
         if !self.is_hidden() {
-            self.skipped.insert(skipped);
+            self.skipped.insert(Skipped::Shadings);
         }
         true
     }
@@ -734,10 +794,39 @@ pub(crate) mod tests {
             }
             Item::Glyph { shape, color } => format!("glyph {} {}", paint(color), points(shape)),
             Item::Clip { shape, rule } => format!("clip{} {}", mark(*rule), points(shape)),
+            Item::Picture {
+                picture,
+                transform,
+                alpha,
+            } => {
+                let (width, height) = picture.size();
+                format!(
+                    "picture {width}x{height} {alpha} {}",
+                    unit_square(transform)
+                )
+            }
+            Item::Stencil {
+                stencil,
+                transform,
+                color,
+            } => {
+                let bytes = stencil.bytes();
+                format!(
+                    "stencil {bytes:?} {} {}",
+                    paint(color),
+                    unit_square(transform)
+                )
+            }
             Item::Unclip => "unclip".into(),
             Item::Group { alpha } => format!("group {alpha}"),
             Item::EndGroup => "end".into(),
         }
+    }
+
+    /// Where the top left and the bottom right corners of an image go.
+    fn unit_square(transform: &Matrix) -> String {
+        let [from, to] = [0.0, 1.0].map(|side| transform.apply(Point::new(side, side)));
+        format!("{},{} {},{}", from.x, from.y, to.x, to.y)
     }
 
     fn mark(rule: FillRule) -> &'static str {
@@ -1034,7 +1123,6 @@ pub(crate) mod tests {
             ("[(a)] TJ", Skipped::Text),
             ("(a) '", Skipped::Text),
             ("1 1 (a) \"", Skipped::Text),
-            ("/I Do", Skipped::Images),
             ("BI /W 1 ID a EI", Skipped::Images),
             ("/Sh sh", Skipped::Shadings),
             ("/B gs", Skipped::BlendModes),
@@ -1282,5 +1370,87 @@ pub(crate) mod tests {
         assert_eq!(draw("/Open Do 1 1 m f").items.len(), 1);
         let kept = draw("/OC /Off BDC /Form Do 1 1 m f EMC /Off /Off BDC 1 1 m f");
         assert_eq!(kept.items.len(), 1);
+    }
+
+    const GRAYS: &str = "/Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /G";
+
+    fn draw_image(entries: &str, content: &str) -> DisplayList {
+        let resources = "/Resources << /XObject << /I 5 0 R >> >>";
+        draw_page(resources, content, &[&stream(entries, "ab")])
+    }
+
+    #[test]
+    fn images_fill_the_unit_square() {
+        let list = draw_image(GRAYS, "20 0 0 10 30 50 cm /I Do");
+        // The first row is the top one.
+        assert_eq!(sketch(&list), ["picture 2x1 1 30,140 50,150"]);
+        assert!(list.skipped.is_empty());
+    }
+
+    #[test]
+    fn images_take_the_opacity_of_fills() {
+        let resources =
+            "/Resources << /XObject << /I 5 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>";
+        let list = draw_page(resources, "/H gs /I Do /I Do", &[&stream(GRAYS, "ab")]);
+        assert_eq!(sketch(&list), ["picture 2x1 0.5 0,199 1,200"; 2]);
+        // It is read only once.
+        let [
+            Item::Picture { picture: a, .. },
+            Item::Picture { picture: b, .. },
+        ] = &list.items[..]
+        else {
+            panic!("should be two pictures");
+        };
+        assert!(Arc::ptr_eq(a, b));
+    }
+
+    #[test]
+    fn stencils_take_the_color_of_fills() {
+        let entries = "/Subtype /Image /ImageMask true /Width 1 /Height 1";
+        let list = draw_image(entries, "1 0 0 rg /I Do");
+        assert_eq!(sketch(&list), ["stencil [255] 1,0,0,1 0,199 1,200"]);
+        // A pattern cannot be painted yet.
+        let list = draw_image(entries, "/P scn /I Do");
+        assert_eq!(sketch(&list), Vec::<String>::new());
+        assert!(list.skipped.contains(&Skipped::Patterns));
+    }
+
+    #[test]
+    fn images_may_be_written_in_the_content() {
+        let resources = "/Resources << /ColorSpace << /Two [/Indexed /RGB 1 <000000FF0000>] >> >>";
+        let content = "BI /W 1 /H 1 /BPC 8 /CS /Two ID \x01 EI 1 0 0 1 5 0 cm \
+            BI /W 1 /H 1 /IM true /D [1 0] ID \x7F EI";
+        let list = draw_page(resources, content, &[]);
+        assert_eq!(
+            sketch(&list),
+            [
+                "picture 1x1 1 0,199 1,200",
+                "stencil [0] 0,0,0,1 5,199 6,200"
+            ]
+        );
+        let Item::Picture { picture, .. } = &list.items[0] else {
+            panic!("should be a picture");
+        };
+        let red = crate::picture::Raster::new(1, 1, vec![255, 0, 0]).expect("one pixel");
+        assert_eq!(picture.colors, crate::picture::Colors::Rgb(red));
+    }
+
+    #[test]
+    fn what_images_lack_is_noted_down() {
+        let list = draw_image("/Subtype /Image", "/I Do");
+        assert_eq!(list.items, []);
+        assert_eq!(list.skipped, BTreeSet::from([Skipped::Images]));
+        let spot = GRAYS.replace("/G", "[/Separation /Gold /DeviceCMYK 9 0 R]");
+        let list = draw_image(&spot, "/I Do");
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.skipped, BTreeSet::from([Skipped::Colors]));
+    }
+
+    #[test]
+    fn images_that_do_not_fit_in_the_limit_are_left_out() {
+        let huge = "/Subtype /Image /Width 20000 /Height 20000 /BitsPerComponent 1 /ColorSpace /G";
+        let list = draw_image(huge, "/I Do 0 0 1 1 re f");
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.skipped, BTreeSet::from([Skipped::Images]));
     }
 }
