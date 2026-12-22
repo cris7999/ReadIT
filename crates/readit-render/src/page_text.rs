@@ -9,6 +9,10 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::geometry::{Matrix, Point};
 
+/// A space that is not in the file, but in a gap. It may be wrong, and so a
+/// word is found also if it has one inside.
+const GUESSED_SPACE: char = '\0';
+
 /// A gap wider than this part of the size of the text is between words.
 const WORD_GAP: f64 = 0.17;
 /// A letter this far from the line, or back in it, in parts of the size, is
@@ -38,7 +42,12 @@ pub struct PageText {
 
 /// What to search for: some text, folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Query(Vec<char>);
+pub struct Query {
+    text: Vec<char>,
+    /// The same backwards, only for what is written from right to left: many
+    /// files have those letters from left to right.
+    reversed: Option<Vec<char>>,
+}
 
 impl Query {
     /// `None` if there is nothing to search for.
@@ -49,8 +58,41 @@ impl Query {
                 folded.push(character);
             }
         }
-        (!folded.is_empty()).then_some(Self(folded))
+        let is_reversible = folded.iter().any(|character| is_right_to_left(*character));
+        let reversed = is_reversible.then(|| folded.iter().rev().copied().collect());
+        (!folded.is_empty()).then_some(Self {
+            text: folded,
+            reversed,
+        })
     }
+
+    /// How many characters at the start of `text` are what is searched.
+    fn length_at(&self, text: &[char]) -> Option<usize> {
+        let backwards = self.reversed.as_deref();
+        starts_with(text, &self.text).or_else(|| starts_with(text, backwards?))
+    }
+}
+
+/// How many characters of `text` are `words`, if it starts with them.
+fn starts_with(text: &[char], words: &[char]) -> Option<usize> {
+    let mut rest = text.iter();
+    for (i, wanted) in words.iter().enumerate() {
+        let mut next = *rest.next()?;
+        if next == GUESSED_SPACE && *wanted == ' ' {
+            next = ' ';
+        } else if next == GUESSED_SPACE && i > 0 {
+            next = *rest.next()?;
+        }
+        if next != *wanted {
+            return None;
+        }
+    }
+    Some(text.len() - rest.len())
+}
+
+/// Whether it is a Hebrew or Arabic letter, or of their neighbours.
+fn is_right_to_left(character: char) -> bool {
+    matches!(character, '\u{590}'..='\u{8FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
 }
 
 /// `character` as it is compared.
@@ -81,17 +123,15 @@ impl PageText {
 
     /// Where `query` is: for each time, a box in every line that it takes.
     pub fn find(&self, query: &Query) -> Vec<Vec<Area>> {
-        let length = query.0.len();
         let mut found = Vec::new();
-        let mut start = 0_usize;
-        while let Some(end) = start.checked_add(length)
-            && let Some(part) = self.characters.get(start..end)
-        {
-            if part == query.0 {
-                found.push(self.boxes(start, end));
-                start = end;
-            } else {
-                start += 1;
+        let mut start = 0;
+        while start < self.characters.len() {
+            match query.length_at(&self.characters[start..]) {
+                Some(length) => {
+                    found.push(self.boxes(start, start + length));
+                    start += length;
+                }
+                None => start += 1,
             }
         }
         found
@@ -209,8 +249,9 @@ impl TextReader {
     }
 
     fn push(&mut self, character: char, letter: u32) {
-        let is_repeated =
-            character == ' ' && matches!(self.text.characters.last(), None | Some(' '));
+        let is_space = |character| matches!(character, ' ' | GUESSED_SPACE);
+        let last = self.text.characters.last().copied();
+        let is_repeated = is_space(character) && last.is_none_or(is_space);
         if !is_repeated {
             self.text.characters.push(character);
             self.text.letters.push(letter);
@@ -251,7 +292,7 @@ impl TextReader {
             self.text.characters.pop();
             self.text.letters.pop();
         } else if gap != Gap::None {
-            self.push(' ', letter);
+            self.push(GUESSED_SPACE, letter);
         }
     }
 
@@ -283,7 +324,8 @@ mod tests {
     }
 
     fn folded(text: &PageText) -> String {
-        text.characters.iter().collect()
+        let characters: String = text.characters.iter().collect();
+        characters.replace(GUESSED_SPACE, " ")
     }
 
     fn query(text: &str) -> Query {
@@ -334,6 +376,37 @@ mod tests {
         assert_eq!(text.find(&query("nada")), Vec::<Vec<Area>>::new());
         assert_eq!(Query::new(" \t "), None);
         assert_eq!(PageText::default().find(&query("a")).len(), 0);
+    }
+
+    #[test]
+    fn wrong_gaps_do_not_hide_a_word() {
+        let text = read(&[
+            (0.0, 10.0, "gr"),
+            (12.0, 10.0, "aduates"),
+            (60.0, 10.0, "a b"),
+        ]);
+        assert_eq!(folded(&text), "gr aduates a b");
+        for (words, times) in [
+            ("graduates", 1),
+            ("gr aduates", 1),
+            ("aduates a", 1),
+            // The space is in the file.
+            ("ab", 0),
+            ("a b", 1),
+            ("bc", 0),
+        ] {
+            assert_eq!(text.find(&query(words)).len(), times, "{words}");
+        }
+    }
+
+    #[test]
+    fn right_to_left_text_is_found_in_both_orders() {
+        for line in ["שלום עולם", "םלוע םולש"] {
+            let text = read(&[(0.0, 10.0, line)]);
+            assert_eq!(text.find(&query("שלום עולם")).len(), 1, "{line}");
+        }
+        let text = read(&[(0.0, 10.0, "abc")]);
+        assert_eq!(text.find(&query("cba")).len(), 0);
     }
 
     #[test]
