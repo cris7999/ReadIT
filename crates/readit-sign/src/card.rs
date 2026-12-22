@@ -107,34 +107,12 @@ impl Card {
             Ok(()) | Err(Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {}
             Err(error) => return Err(error.into()),
         }
-        let certificates = session.find_objects(&[Attribute::Class(ObjectClass::CERTIFICATE)])?;
-        let certificates: Vec<(Vec<u8>, Vec<u8>)> = certificates
-            .into_iter()
-            .filter_map(|object| read_certificate(&session, object))
-            .collect();
-        let keys = session.find_objects(&[
-            Attribute::Class(ObjectClass::PRIVATE_KEY),
-            Attribute::Sign(true),
-        ])?;
-        let mut people = keys.into_iter().filter_map(|handle| {
-            let id = value(&session, handle, AttributeType::Id)?;
-            let (_, own) = certificates.iter().find(|(owner, _)| *owner == id)?;
-            Some((handle, Certificate::new(own.clone(), Vec::new()).ok()?))
-        });
-        // A card may have other certificates, only to say who somebody is.
-        let first = people.next().ok_or(Problem::NoCertificate)?;
-        let is_best = first.1.is_for_documents();
-        let best = (!is_best).then(|| people.find(|(_, own)| own.is_for_documents()));
-        let (handle, own) = best.flatten().unwrap_or(first);
+        let (handle, certificate) = signer(&session)?;
         let algorithm = match key_type(&session, handle)? {
             KeyType::RSA => Algorithm::Rsa,
             KeyType::EC => Algorithm::Ecdsa,
             _ => return Err(Problem::UnknownKey),
         };
-        let certificate = Certificate::new(
-            own.chain()[0].clone(),
-            authorities(&own, certificates.into_iter().map(|(_, der)| der)),
-        )?;
         let key = CardKey {
             session,
             handle,
@@ -145,6 +123,32 @@ impl Card {
             key: Box::new(key),
         })
     }
+}
+
+/// The key to sign documents, and its certificate with those that vouch for
+/// it.
+fn signer(session: &Session) -> Result<(ObjectHandle, Certificate), Problem> {
+    let certificates = session.find_objects(&[Attribute::Class(ObjectClass::CERTIFICATE)])?;
+    let certificates: Vec<(Vec<u8>, Vec<u8>)> = certificates
+        .into_iter()
+        .filter_map(|object| read_certificate(session, object))
+        .collect();
+    let keys = session.find_objects(&[
+        Attribute::Class(ObjectClass::PRIVATE_KEY),
+        Attribute::Sign(true),
+    ])?;
+    let people = keys.into_iter().filter_map(|handle| {
+        let id = value(session, handle, AttributeType::Id)?;
+        let (_, own) = certificates.iter().find(|(owner, _)| *owner == id)?;
+        Some((handle, Certificate::new(own.clone(), Vec::new()).ok()?))
+    });
+    // A card may have other certificates, only to say who somebody is.
+    let (handle, own) = people
+        .min_by_key(|(_, own)| !own.is_for_documents())
+        .ok_or(Problem::NoCertificate)?;
+    let others = certificates.iter().map(|(_, der)| der.clone());
+    let chain = authorities(&own, others);
+    Ok((handle, Certificate::new(own.chain()[0].clone(), chain)?))
 }
 
 /// Those of `certificates` that vouch for `own`, each for the one before.

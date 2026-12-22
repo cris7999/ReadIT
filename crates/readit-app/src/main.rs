@@ -10,13 +10,17 @@ mod guide;
 mod icon;
 mod layout;
 mod open_file;
+mod photo;
 mod search;
 mod selection;
+mod signing;
+mod stamp;
 #[cfg(test)]
 mod test_file;
 mod theme;
 mod view;
 mod viewer;
+mod waiting;
 mod worker;
 
 use std::path::PathBuf;

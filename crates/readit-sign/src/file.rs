@@ -3,6 +3,7 @@
 
 use p12_keystore::error::Error;
 use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
+use p256::ecdsa::signature::hazmat::PrehashSigner;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::{PrivateKey, traits::PublicKeyParts};
@@ -55,10 +56,10 @@ impl Key for p256::ecdsa::SigningKey {
     }
 
     fn sign(&self, hash: &[u8; 32]) -> Result<Vec<u8>, String> {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        let signature: p256::ecdsa::Signature =
-            self.sign_prehash(hash).map_err(|error| error.to_string())?;
-        Ok(signature.to_der().as_bytes().to_vec())
+        let write = |signature: p256::ecdsa::Signature| signature.to_der().as_bytes().to_vec();
+        self.sign_prehash(hash)
+            .map(write)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -68,9 +69,9 @@ impl Key for p384::ecdsa::SigningKey {
     }
 
     fn sign(&self, hash: &[u8; 32]) -> Result<Vec<u8>, String> {
-        use p384::ecdsa::signature::hazmat::PrehashSigner;
-        let signature: p384::ecdsa::Signature =
-            self.sign_prehash(hash).map_err(|error| error.to_string())?;
-        Ok(signature.to_der().as_bytes().to_vec())
+        let write = |signature: p384::ecdsa::Signature| signature.to_der().as_bytes().to_vec();
+        self.sign_prehash(hash)
+            .map(write)
+            .map_err(|error| error.to_string())
     }
 }

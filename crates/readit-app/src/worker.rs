@@ -5,22 +5,26 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::SystemTime;
 
 use eframe::egui::ColorImage;
 use readit_core::Password;
 use readit_core::document::Document;
 use readit_core::error::{Error, ErrorKind};
+use readit_core::moment::Moment;
 use readit_core::navigation::Navigator;
 use readit_core::page::Page;
+use readit_core::signature::{SignError, Signature, Signer};
 use readit_render::display_list::{DisplayList, Skipped};
 use readit_render::page_text::{PageText, Query};
 use readit_render::rasterizer::Rasterizer;
 use readit_render::vello::VelloCpu;
-use readit_render::{display_list, page_size, page_text};
+use readit_render::{area_in_page, display_list, page_size, page_text};
 
 use crate::guide::{self, Heading, Link};
 use crate::search::Match;
 use crate::selection::Selection;
+use crate::stamp::Stamp;
 use crate::view::{Part, Wish};
 
 /// Most letters of the pages kept to use them again: 130 MB.
@@ -36,6 +40,8 @@ enum Order {
     Search(Option<SearchOrder>),
     Copy(Selection),
     Protect(Protection),
+    /// To save a copy with a signature.
+    Sign(Box<Stamp>, PathBuf),
 }
 
 /// A copy with a password, and where to save it.
@@ -92,6 +98,8 @@ pub enum Event {
     },
     /// Whether the copy with a password was saved.
     Protected(Result<(), String>),
+    /// Where the copy with a signature was saved.
+    Signed(Result<PathBuf, String>),
     /// The file cannot be read; nothing else will come.
     Failed(String),
     Drawn(Wish, Result<Drawing, String>),
@@ -154,6 +162,11 @@ impl Worker {
             .send(Order::Protect(Protection { password, path }));
     }
 
+    /// Saves in `path` a copy with `stamp` in its place.
+    pub fn sign(&self, stamp: Stamp, path: PathBuf) {
+        let _ = self.orders.send(Order::Sign(Box::new(stamp), path));
+    }
+
     /// Asks for the text chosen.
     pub fn copy(&self, selection: Selection) {
         let _ = self.orders.send(Order::Copy(selection));
@@ -207,6 +220,14 @@ impl From<Error> for Problem {
     }
 }
 
+/// Why a copy cannot be made.
+fn explain(error: &Error) -> String {
+    match error.kind {
+        ErrorKind::PasswordNeeded => "tiene adjuntos cifrados con otra contraseña".into(),
+        _ => format!("una parte del archivo está dañada ({error})"),
+    }
+}
+
 /// The text chosen, while it is gathered page by page.
 struct Copying {
     selection: Selection,
@@ -217,6 +238,8 @@ struct Copying {
 /// What the thread keeps.
 struct Artist {
     doc: Document,
+    /// The one that opens the file, to check the copies.
+    password: String,
     pages: Vec<Page>,
     navigator: Navigator,
     rasterizer: VelloCpu,
@@ -234,6 +257,7 @@ struct Artist {
     read: HashSet<usize>,
     copying: Option<Copying>,
     protection: Option<Protection>,
+    signing: Option<(Box<Stamp>, PathBuf)>,
     texts: HashMap<usize, Arc<PageText>>,
     /// How many more letters may be kept.
     letters_left: usize,
@@ -246,6 +270,7 @@ impl Artist {
         let pages = doc.pages()?;
         Ok(Self {
             doc,
+            password: password.to_string(),
             navigator: Navigator::new(&pages),
             pages,
             rasterizer: VelloCpu::default(),
@@ -257,6 +282,7 @@ impl Artist {
             read: HashSet::new(),
             copying: None,
             protection: None,
+            signing: None,
             texts: HashMap::new(),
             letters_left: MAX_KEPT_LETTERS,
         })
@@ -283,6 +309,9 @@ impl Artist {
                 listens = tell(Event::Drawn(wish, self.draw(wish)));
             } else if let Some(protection) = self.protection.take() {
                 listens = tell(Event::Protected(self.protect(&protection)));
+            } else if let Some((stamp, path)) = self.signing.take() {
+                let signed = self.sign(&stamp, &path);
+                listens = tell(Event::Signed(signed.map(|()| path)));
             } else if let Some(event) = self.use_text() {
                 listens = tell(event);
             }
@@ -294,23 +323,45 @@ impl Artist {
             && self.unread.is_empty()
             && self.copying.is_none()
             && self.protection.is_none()
+            && self.signing.is_none()
             && self.search.is_none()
     }
 
-    /// Saves a copy with a password. It takes the place of another file only
-    /// when it is whole, and once it is known that it opens.
+    /// Saves a copy with a password.
     fn protect(&self, Protection { password, path }: &Protection) -> Result<(), String> {
-        let to_text = |error: Error| match error.kind {
-            ErrorKind::PasswordNeeded => "tiene adjuntos cifrados con otra contraseña".into(),
-            _ => format!("una parte del archivo está dañada ({error})"),
-        };
         let new = Password::new(password).ok_or("la contraseña está vacía")?;
-        let bytes = self.doc.protected(&new).map_err(to_text)?;
-        let copy = Document::open(bytes.clone(), password).map_err(to_text)?;
-        if copy.pages().map_err(to_text)?.len() != self.pages.len() {
+        let bytes = self.doc.protected(&new).map_err(|error| explain(&error))?;
+        self.save(bytes, password, path)
+    }
+
+    /// Saves a copy with a signature.
+    fn sign(&self, stamp: &Stamp, path: &Path) -> Result<(), String> {
+        let (page, area) = stamp.place.as_ref().ok_or("no tiene un sitio")?;
+        let page = self.pages.get(*page).ok_or("la página no existe")?;
+        let signature = Signature {
+            mark: &stamp.mark,
+            page,
+            area: area_in_page(page, area).ok_or("la página no tiene tamaño")?,
+            moment: Moment::from(SystemTime::now()),
+            signer: stamp.signer.as_deref().map(|signer| signer as &dyn Signer),
+        };
+        let bytes = self.doc.signed(&signature).map_err(|error| match error {
+            SignError::Document(error) => explain(&error),
+            SignError::Forbidden => "quien lo hizo no permite añadir firmas".into(),
+            SignError::Signer(problem) => format!("el certificado no responde ({problem})"),
+        })?;
+        self.save(bytes, &self.password, path)
+    }
+
+    /// Saves a copy. It takes the place of another file only when it is
+    /// whole, and once it is known that it opens.
+    fn save(&self, bytes: Vec<u8>, password: &str, path: &Path) -> Result<(), String> {
+        let copy = Document::open(bytes.clone(), password);
+        let pages = copy.and_then(|copy| copy.pages());
+        if pages.map_err(|error| explain(&error))?.len() != self.pages.len() {
             return Err("la copia no tiene las mismas páginas".into());
         }
-        let mut unfinished = path.clone().into_os_string();
+        let mut unfinished = path.to_path_buf().into_os_string();
         unfinished.push(".part");
         let saved =
             std::fs::write(&unfinished, bytes).and_then(|()| std::fs::rename(&unfinished, path));
@@ -374,6 +425,7 @@ impl Artist {
             // Only while the file opens.
             Order::Unlock(_) => {}
             Order::Protect(protection) => self.protection = Some(protection),
+            Order::Sign(stamp, path) => self.signing = Some((stamp, path)),
             Order::Search(search) => self.search = search.map(|search| (search, 0)),
             Order::Copy(selection) => {
                 self.copying = Some(Copying {

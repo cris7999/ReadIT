@@ -14,7 +14,10 @@ workspace = true
 eframe.workspace = true
 readit-core = { path = "../readit-core" }
 readit-render = { path = "../readit-render" }
+readit-sign = { path = "../readit-sign" }
+png.workspace = true
 rfd.workspace = true
+zune-jpeg.workspace = true
 
 [dev-dependencies]
 readit-core = { path = "../readit-core", features = ["test-pdf"] }

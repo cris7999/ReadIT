@@ -2931,9 +2931,12 @@ name = "readit-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "png",
  "readit-core",
  "readit-render",
+ "readit-sign",
  "rfd",
+ "zune-jpeg",
 ]
 
 [[package]]

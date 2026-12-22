@@ -2,6 +2,7 @@
 
 mod selecting;
 mod side;
+mod stamping;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use crate::guide::{Goal, Heading, Spot};
 use crate::layout::{GAP, Layout, Position, zoomed_offset};
 use crate::search::Search;
 use crate::selection::Selection;
+use crate::stamp::Stamp;
 use crate::theme::{FOUND, FOUND_CURRENT, LINK, PAGE_SHADOW};
 use crate::view::{Screen, View, Wish};
 use crate::worker::{Event, SearchOrder, Worker};
@@ -71,6 +73,12 @@ pub struct OpenFile {
     pub selection: Option<Selection>,
     /// What the user must know of what was done.
     pub news: Option<String>,
+    /// A copy that was signed, to see it.
+    pub signed: Option<PathBuf>,
+    /// The signature that looks for its place.
+    stamp: Option<Stamp>,
+    /// Where the pointer was pressed to give it a size.
+    stamp_start: Option<Pos2>,
     /// The pointer is choosing text.
     is_selecting: bool,
     /// The thumbnails in sight in this frame.
@@ -101,6 +109,9 @@ impl OpenFile {
             texts: HashMap::new(),
             selection: None,
             news: None,
+            signed: None,
+            stamp: None,
+            stamp_start: None,
             is_selecting: false,
             thumbnail_wishes: Vec::new(),
             marked_page: None,
@@ -122,6 +133,10 @@ impl OpenFile {
                         Ok(()) => "Copia protegida guardada".into(),
                         Err(problem) => format!("No se ha guardado la copia: {problem}"),
                     });
+                }
+                Event::Signed(Ok(path)) => self.signed = Some(path),
+                Event::Signed(Err(problem)) => {
+                    self.news = Some(format!("No se ha podido firmar: {problem}"));
                 }
                 Event::Searched(id, page, matches) => {
                     if let Some(search) = &mut self.search {
@@ -148,7 +163,7 @@ impl OpenFile {
         (!names.is_empty()).then(|| names.join(", "))
     }
 
-    fn go_to_page(&mut self, page: usize) {
+    pub fn go_to_page(&mut self, page: usize) {
         if page < self.layout.page_count() {
             self.target_spot = Some(Spot {
                 page,
@@ -333,6 +348,7 @@ impl OpenFile {
             | Command::Outline
             | Command::FullScreen
             | Command::Protect
+            | Command::Sign
             | Command::Leave
             | Command::Help => {}
         }
@@ -453,9 +469,11 @@ impl OpenFile {
         };
         let pages: Vec<(usize, Rect)> = self.view.visible_pages(&self.layout).map(place).collect();
         // Under the links, which take their clicks.
-        self.select(ui, &pages);
+        if self.stamp.is_none() {
+            self.select(ui, &pages);
+        }
         let mut goal = None;
-        for (page, area) in pages {
+        for (page, area) in pages.iter().copied() {
             let (corner, size) = (area.min, area.size());
             let painter = ui.painter();
             painter.add(PAGE_SHADOW.as_shape(area, 0.0));
@@ -463,8 +481,11 @@ impl OpenFile {
             self.drawings.paint_detail(painter, page, corner, zoom);
             self.paint_matches(painter, page, corner);
             self.paint_selection(painter, page, corner);
-            goal = self.show_link(ui, page, corner).or(goal);
+            if self.stamp.is_none() {
+                goal = self.show_link(ui, page, corner).or(goal);
+            }
         }
+        self.show_stamp(ui, &pages);
         if let Some(goal) = goal {
             self.follow(goal, ui.ctx());
         }

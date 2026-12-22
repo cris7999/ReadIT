@@ -34,6 +34,8 @@ pub enum Command {
     FullScreen,
     /// To save a copy with a password.
     Protect,
+    /// To sign a copy.
+    Sign,
     /// Leaves the search, the text chosen or the full screen.
     Leave,
     Help,

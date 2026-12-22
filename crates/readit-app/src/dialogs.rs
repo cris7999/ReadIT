@@ -172,7 +172,7 @@ pub fn main_button(ui: &mut Ui, text: &str) -> Response {
     ui.add(Button::new(text).fill(accent).min_size(size))
 }
 
-fn password_field(
+pub fn password_field(
     ui: &mut Ui,
     id: &str,
     hint: &str,
@@ -195,6 +195,6 @@ fn password_field(
 }
 
 /// Whether the user ends writing in a field.
-fn is_entered(ui: &Ui, field: &Response) -> bool {
+pub fn is_entered(ui: &Ui, field: &Response) -> bool {
     field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
 }

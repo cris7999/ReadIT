@@ -1,7 +1,7 @@
 //! The window: a bar with the controls, the thumbnails and the document.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{
     self, Align, Align2, Area, Button, CentralPanel, Color32, Context, FontId, Frame, Grid, Id,
@@ -15,7 +15,9 @@ use crate::icon::{self, BUTTON, Icon};
 use crate::layout::Layout;
 use crate::open_file::{ACTUAL_SIZE, OpenFile, Zoom, canvas};
 use crate::search::Search;
+use crate::signing::{self, Ink, Signing};
 use crate::theme::BAR;
+use crate::waiting::in_a_thread;
 use crate::worker::{Event, Worker};
 
 /// The width of the controls in the middle of the bar.
@@ -30,8 +32,14 @@ pub struct Viewer {
     /// The file in the window.
     path: PathBuf,
     protect: Option<Protect>,
-    /// The password of the copy, and the dialog to choose where to save it.
-    saving: Option<(String, Receiver<Option<PathBuf>>)>,
+    signing: Option<Signing>,
+    /// What the user drew to sign, for the next time.
+    ink: Ink,
+    /// The copy, and the dialog to choose where to save it.
+    saving: Option<(Copy, Receiver<Option<PathBuf>>)>,
+    copy_dialog: CopyDialog,
+    /// The page to show when the file opens.
+    first_page: Option<usize>,
     notice: Option<Notice>,
     shows_side: bool,
     side: Side,
@@ -40,6 +48,23 @@ pub struct Viewer {
     shows_help: bool,
     is_full_screen: bool,
     page_field: PageField,
+}
+
+/// What a copy of the file has that the file does not.
+enum Copy {
+    /// This password.
+    Protected(String),
+    /// The signature that is in its place.
+    Signed,
+}
+
+/// Asks where to save a copy of a file, which adds a word to its name.
+struct CopyDialog(fn(&Path, &str, Context) -> Receiver<Option<PathBuf>>);
+
+impl Default for CopyDialog {
+    fn default() -> Self {
+        Self(choose_copy)
+    }
 }
 
 /// What the panel on the left shows.
@@ -98,7 +123,9 @@ impl Viewer {
         self.state = State::Opening(name, worker);
         // They were about the file that is gone.
         self.protect = None;
+        self.signing = None;
         self.saving = None;
+        self.first_page = None;
         self.page_field = PageField::Idle;
     }
 
@@ -122,6 +149,8 @@ impl Viewer {
             self.show_help(ui.ctx());
         }
         self.show_protect(ui.ctx());
+        self.show_signing(ui.ctx());
+        self.save_signed(ui.ctx());
         self.show_notice(ui.ctx(), document.response.rect);
         show_drop_hint(ui);
     }
@@ -146,7 +175,11 @@ impl Viewer {
         self.state = match std::mem::take(&mut self.state) {
             State::Opening(name, worker) => match worker.events.try_recv() {
                 Ok(Event::Opened(pages)) => {
-                    State::Open(Box::new(OpenFile::new(worker, Layout::new(pages))))
+                    let mut file = OpenFile::new(worker, Layout::new(pages));
+                    if let Some(page) = self.first_page.take() {
+                        file.go_to_page(page);
+                    }
+                    State::Open(Box::new(file))
                 }
                 Ok(Event::Locked { is_retry }) => {
                     let mut lock = Lock::default();
@@ -164,6 +197,12 @@ impl Viewer {
         };
         if let State::Open(file) = &mut self.state {
             file.receive_events(ctx);
+            if let Some(path) = file.signed.take() {
+                let page = file.current_page();
+                self.open(path, ctx);
+                self.first_page = Some(page);
+                self.notice = Some(Notice::new("Copia firmada guardada".into()));
+            }
         }
     }
 
@@ -195,6 +234,12 @@ impl Viewer {
                     self.protect = Some(Protect::default());
                 }
             }
+            Command::Sign => {
+                if let State::Open(file) = &mut self.state {
+                    file.drop_stamp();
+                    self.signing = Some(Signing::new(self.ink.clone()));
+                }
+            }
             Command::Leave => self.leave(ctx),
             Command::Help => self.shows_help = !self.shows_help,
             _ => {
@@ -211,7 +256,9 @@ impl Viewer {
             self.shows_help = false;
         } else if self.protect.is_some() {
             self.protect = None;
-        } else if !self.close_search() && !self.clear_selection() {
+        } else if self.signing.is_some() {
+            self.signing = None;
+        } else if !self.drop_stamp() && !self.close_search() && !self.clear_selection() {
             self.set_full_screen(false, ctx);
         }
     }
@@ -240,6 +287,14 @@ impl Viewer {
     fn clear_selection(&mut self) -> bool {
         match &mut self.state {
             State::Open(file) => file.clear_selection(),
+            _ => false,
+        }
+    }
+
+    /// Whether there was a signature without saving.
+    fn drop_stamp(&mut self) -> bool {
+        match &mut self.state {
+            State::Open(file) => file.drop_stamp(),
             _ => false,
         }
     }
@@ -440,20 +495,59 @@ impl Viewer {
         };
         self.protect = None;
         if let Answer::Password(password) = answer {
-            let dialog = choose_copy(&self.path, ctx.clone());
-            self.saving = Some((password, dialog));
+            self.save_copy(Copy::Protected(password), "protegido", ctx);
+        }
+    }
+
+    fn save_copy(&mut self, copy: Copy, word: &str, ctx: &Context) {
+        let CopyDialog(ask) = self.copy_dialog;
+        self.saving = Some((copy, ask(&self.path, word, ctx.clone())));
+    }
+
+    /// Asks how to sign, and then where in the page.
+    fn show_signing(&mut self, ctx: &Context) {
+        let answer = self.signing.as_mut().and_then(|signing| signing.show(ctx));
+        let Some(answer) = answer else {
+            return;
+        };
+        self.signing = None;
+        if let (signing::Answer::Place(stamp, ink), State::Open(file)) = (answer, &mut self.state) {
+            self.ink = ink;
+            file.place(*stamp);
+        }
+    }
+
+    /// Asks where to save the copy once the signature is in its place, and
+    /// says how to put it there until then.
+    fn save_signed(&mut self, ctx: &Context) {
+        let State::Open(file) = &self.state else {
+            return;
+        };
+        if file.has_placed_stamp() {
+            if self.saving.is_none() {
+                self.save_copy(Copy::Signed, "firmado", ctx);
+            }
+        } else if file.has_stamp() {
+            show_hint(
+                ctx,
+                "Haz clic donde quieras la firma, o arrastra para darle tamaño. Esc cancela.",
+            );
         }
     }
 
     /// Saves the copy once its place is chosen.
     fn receive_copy(&mut self) {
-        let Some((password, dialog)) = self.saving.take() else {
+        let Some((copy, dialog)) = self.saving.take() else {
             return;
         };
         match (dialog.try_recv(), &mut self.state) {
-            (Ok(Some(path)), State::Open(file)) => file.protect(password, path),
-            (Err(TryRecvError::Empty), _) => self.saving = Some((password, dialog)),
-            // The user does not want it any more.
+            (Ok(Some(path)), State::Open(file)) => match copy {
+                Copy::Protected(password) => file.protect(password, path),
+                Copy::Signed => file.sign(path),
+            },
+            (Err(TryRecvError::Empty), _) => self.saving = Some((copy, dialog)),
+            // The user does not want it any more, or in another place.
+            (_, State::Open(file)) => file.lift_stamp(),
             _ => {}
         }
     }
@@ -539,9 +633,10 @@ fn show_menu(ui: &mut Ui, has_file: bool) -> Option<Command> {
             Command::Protect,
             has_file,
         );
+        let sign = item(ui, "Firmar…", "", Command::Sign, has_file);
         ui.separator();
         let help = item(ui, "Teclas", "F1", Command::Help, true);
-        open.or(protect).or(help)
+        open.or(protect).or(sign).or(help)
     });
     menu.and_then(|menu| menu.inner)
 }
@@ -671,26 +766,12 @@ fn choose_file(ctx: Context) -> Receiver<Option<PathBuf>> {
     in_a_thread(ctx, || dialog.pick_file())
 }
 
-/// Asks for a file in another thread, so that the window keeps drawing.
-fn in_a_thread(
-    ctx: Context,
-    ask: impl FnOnce() -> Option<PathBuf> + Send + 'static,
-) -> Receiver<Option<PathBuf>> {
-    let (sender, receiver) = channel();
-    std::thread::spawn(move || {
-        // The window may be gone by now.
-        let _ = sender.send(ask());
-        ctx.request_repaint();
-    });
-    receiver
-}
-
-/// Asks where to save the copy of `original` with a password.
-fn choose_copy(original: &Path, ctx: Context) -> Receiver<Option<PathBuf>> {
+/// Asks where to save a copy of `original`, with `word` after its name.
+fn choose_copy(original: &Path, word: &str, ctx: Context) -> Receiver<Option<PathBuf>> {
     let name = original.file_stem().unwrap_or_default().to_string_lossy();
     let mut dialog = rfd::FileDialog::new()
         .add_filter("PDF", &["pdf", "PDF"])
-        .set_file_name(format!("{name} protegido.pdf"));
+        .set_file_name(format!("{name} {word}.pdf"));
     if let Some(folder) = original.parent() {
         dialog = dialog.set_directory(folder);
     }
@@ -703,6 +784,20 @@ fn choose_copy(original: &Path, ctx: Context) -> Receiver<Option<PathBuf>> {
             path.with_extension("pdf")
         })
     })
+}
+
+/// Some words at the top, while the pointer has something to do.
+fn show_hint(ctx: &Context, text: &str) {
+    let place = ctx.content_rect().center_top() + Vec2::new(0.0, BAR + 12.0);
+    Area::new(Id::unique("hint"))
+        .order(Order::Foreground)
+        .interactable(false)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(place)
+        .show(ctx, |ui| {
+            let frame = Frame::popup(ui.style()).inner_margin(Margin::symmetric(16, 10));
+            frame.show(ui, |ui| ui.add(egui::Label::new(text).selectable(false)));
+        });
 }
 
 /// The window without a document. Whether the user wants to choose one.
@@ -752,6 +847,8 @@ mod tests {
     use crate::test_file::TestFile;
     use crate::view::{Part, Slot, Wish};
     use eframe::egui::{PointerButton, RawInput, Shape, epaint::ClippedShape};
+    use readit_core::object::{Name, Object};
+    use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
     /// The viewer in a window of 700 × 500 points that nobody sees.
@@ -1308,7 +1405,7 @@ mod tests {
         // The dialog of the system cannot be used here.
         let copy = TestFile::new(b"");
         let (sender, receiver) = channel();
-        window.viewer.saving = Some(("clave".into(), receiver));
+        window.viewer.saving = Some((Copy::Protected("clave".into()), receiver));
         window.frame(Vec::new());
         assert!(window.viewer.saving.is_some());
         sender.send(Some(copy.path())).expect("somebody waits");
@@ -1316,6 +1413,111 @@ mod tests {
         let bytes = std::fs::read(copy.path()).expect("the copy");
         let copy = readit_core::document::Document::open(bytes, "clave");
         assert_eq!(copy.expect("opens").pages().expect("pages").len(), 2);
+    }
+
+    /// Chooses the file itself, so that it is deleted with it.
+    fn over_the_original(path: &Path, _: &str, _: Context) -> Receiver<Option<PathBuf>> {
+        let (sender, receiver) = channel();
+        sender.send(Some(path.to_path_buf())).expect("open");
+        receiver
+    }
+
+    fn no_place(_: &Path, _: &str, _: Context) -> Receiver<Option<PathBuf>> {
+        channel().1
+    }
+
+    /// Opens the window to sign in a file and draws something in it.
+    fn window_to_sign(file: &TestFile) -> Window {
+        let mut window = Window::drawn(file);
+        window.viewer.copy_dialog = CopyDialog(over_the_original);
+        window.click(Pos2::new(692.0 - BUTTON / 2.0, BAR / 2.0));
+        window.click_text("Firmar…");
+        window.wait(|window| window.text().contains("Dibuja aquí tu firma"));
+        // The paper is in the middle.
+        window.frame(Vec::new());
+        window.drag(Pos2::new(300.0, 150.0), Pos2::new(400.0, 190.0));
+        window
+    }
+
+    /// The kinds of annotations in a page of a file.
+    fn annotations(file: &TestFile, page: usize) -> Vec<Object> {
+        let bytes = std::fs::read(file.path()).expect("the file");
+        let doc = readit_core::document::Document::from_bytes(bytes).expect("opens");
+        let page = Object::Reference(doc.pages().expect("pages")[page].id);
+        let Ok(Object::Dictionary(page)) = doc.resolve(&page) else {
+            panic!("no page");
+        };
+        let list = page.get("Annots").map(|list| doc.resolve(list));
+        let Some(Ok(Object::Array(list))) = list else {
+            return Vec::new();
+        };
+        let list = list.iter().map(|one| doc.resolve(one));
+        let kinds = list.map(|one| match one {
+            Ok(Object::Dictionary(one)) => one.get("Subtype").cloned(),
+            _ => None,
+        });
+        kinds.flatten().collect()
+    }
+
+    #[test]
+    fn a_drawing_signs_a_copy_where_the_user_clicks() {
+        let file = TestFile::with_pages(3);
+        let mut window = window_to_sign(&file);
+        window.click_text("Colocar en la página");
+        window.wait(|window| window.text().contains("Haz clic donde quieras"));
+        // The user regrets the place, since nothing is chosen.
+        window.viewer.copy_dialog = CopyDialog(no_place);
+        let place = window.place(0, 50.0, 40.0);
+        window.drag(place, place);
+        window.wait(|window| window.text().contains("Haz clic donde quieras"));
+        assert_eq!(annotations(&file, 0), []);
+        window.viewer.copy_dialog = CopyDialog(over_the_original);
+        window.drag(place, place);
+        window.wait(|window| window.text().contains("Copia firmada guardada"));
+        window.wait(Window::is_drawn);
+        let stamp = Object::Name(Name::from("Stamp"));
+        assert_eq!(annotations(&file, 0), [stamp]);
+        assert!(!window.file().has_stamp());
+        // What was drawn is there the next time.
+        window.click(Pos2::new(692.0 - BUTTON / 2.0, BAR / 2.0));
+        window.click_text("Firmar…");
+        window.click_text("Colocar en la página");
+        window.wait(|window| window.text().contains("Haz clic donde quieras"));
+        window.tap(Key::Escape);
+        assert!(!window.file().has_stamp());
+    }
+
+    #[test]
+    fn a_certificate_signs_with_its_password() {
+        let file = TestFile::with_pages(3);
+        let mut window = window_to_sign(&file);
+        window.click_text("Archivo");
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let certificate = folder.join("../readit-sign/assets/test/curve.p12");
+        let signing = window.viewer.signing.as_mut().expect("open");
+        signing.choose_file(certificate);
+        window.wait(|window| window.text().contains("curve.p12"));
+        for (password, answer) in [("mala", "Esa contraseña no es"), ("clave ñ", "Caduca el")] {
+            window.click_text("Contraseña del certificado");
+            window.write(password);
+            window.tap(Key::Enter);
+            window.wait(|window| window.text().contains(answer));
+        }
+        window.click_text("Colocar en la página");
+        window.wait(|window| window.text().contains("Haz clic donde quieras"));
+        // Another page, and with a size.
+        window.press(NONE, Key::ArrowRight);
+        let (from, to) = (window.place(1, 20.0, 20.0), window.place(1, 80.0, 30.0));
+        window.drag(from, to);
+        window.wait(|window| window.text().contains("Copia firmada guardada"));
+        window.wait(Window::is_drawn);
+        assert_eq!(window.file().current_page(), 1);
+        assert_eq!(annotations(&file, 0), []);
+        let field = Object::Name(Name::from("Widget"));
+        assert_eq!(annotations(&file, 1), [field]);
+        let bytes = std::fs::read(file.path()).expect("the copy");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("ETSI.CAdES.detached"));
     }
 
     #[test]
