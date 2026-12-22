@@ -8,6 +8,7 @@ pub mod content;
 pub mod document;
 pub mod error;
 mod filter;
+pub mod image;
 mod lexer;
 pub mod object;
 mod object_stream;
@@ -15,6 +16,7 @@ pub mod page;
 mod page_tree;
 pub mod parser;
 mod rebuild;
+mod run_length;
 /// Builders of small valid PDFs for tests, also for other crates' tests.
 #[cfg(any(test, feature = "test-pdf"))]
 pub mod test_pdf;

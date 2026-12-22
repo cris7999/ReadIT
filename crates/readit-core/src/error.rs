@@ -44,6 +44,8 @@ pub enum ErrorKind {
     UnsupportedFilter,
     /// FlateDecode data is not valid zlib.
     InvalidFlate,
+    /// LZWDecode data is empty or corrupt from the start.
+    InvalidLzw,
     /// A stream decodes to more bytes than the limit allows.
     DecodedTooLarge,
     /// `/DecodeParms` has values no predictor can use.

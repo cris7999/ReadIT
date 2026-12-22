@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
+use crate::image::ImageData;
 use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
 use crate::object_stream::{ObjectStream, ObjectStreams};
 use crate::page::Page;
@@ -279,6 +280,12 @@ impl Document {
         filter::decode_stream(stream, &|object| self.resolve(object))
     }
 
+    /// The data of the image `stream`, with its `/Filter` chain applied
+    /// except for a last filter that is an image format.
+    pub fn decode_image(&self, stream: &Stream) -> Result<ImageData> {
+        filter::decode_image(stream, &|object| self.resolve(object))
+    }
+
     /// An error located at the start of object `id`, or at 0 if it has none.
     pub(crate) fn error_at(&self, id: ObjectId, kind: ErrorKind) -> Error {
         let offset = match self.xref.get(id.number) {
@@ -312,6 +319,7 @@ fn read_header(bytes: &[u8]) -> Result<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::{ImageCodec, ImageFormat};
     use crate::object::PdfString;
     use crate::test_pdf::{modern_pdf, offset_of, pdf, pdf_with_trailer, raw_xref_stream, update};
 
@@ -489,7 +497,8 @@ mod tests {
     fn decode_stream_rejects_filters_it_does_not_know() {
         let doc = open(two_objects());
         for dict in [
-            "<< /Filter /LZWDecode >>",
+            "<< /Filter /Crypt >>",
+            "<< /Filter /DCTDecode >>",
             "<< /Filter 5 >>",
             "<< /Filter [/FlateDecode 5] >>",
         ] {
@@ -498,6 +507,43 @@ mod tests {
                 .expect_err("unsupported");
             assert_eq!(error.kind, ErrorKind::UnsupportedFilter, "{dict}");
         }
+    }
+
+    #[test]
+    fn decode_image_leaves_the_last_filter_if_only_images_have_it() {
+        let doc = open(two_objects());
+        let read = |dict: &str, data: &[u8]| -> Result<_> {
+            let image = doc.decode_image(&stream(dict, data))?;
+            Ok((image.data, image.codec))
+        };
+        let codec = |format, parms| {
+            let parms = stream(parms, b"").dict;
+            Some(ImageCodec { format, parms })
+        };
+        assert_eq!(
+            read("<< /Filter /AHx >>", b"4142"),
+            Ok((b"AB".into(), None))
+        );
+        assert_eq!(
+            read("<< /Filter [/AHx /DCT] >>", b"4142"),
+            Ok((b"AB".into(), codec(ImageFormat::Jpeg, "<< >>")))
+        );
+        assert_eq!(
+            read(
+                "<< /Filter /CCITTFaxDecode /DecodeParms << /K -1 >> >>",
+                b"x"
+            ),
+            Ok((b"x".into(), codec(ImageFormat::Fax, "<< /K -1 >>")))
+        );
+        for (name, format) in [
+            ("JPXDecode", ImageFormat::Jpeg2000),
+            ("JBIG2Decode", ImageFormat::Jbig2),
+        ] {
+            let (_, found) = read(&format!("<< /Filter /{name} >>"), b"").expect("known");
+            assert_eq!(found, codec(format, "<< >>"));
+        }
+        let error = read("<< /Filter [/DCT /AHx] >>", b"").expect_err("not the last one");
+        assert_eq!(error.kind, ErrorKind::UnsupportedFilter);
     }
 
     #[test]

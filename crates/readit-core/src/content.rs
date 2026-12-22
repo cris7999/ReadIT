@@ -1,12 +1,29 @@
 //! Content streams: the operators that draw a page (ISO 32000-2 §7.8.2).
 
 use crate::lexer::is_whitespace;
-use crate::object::Object;
+use crate::object::{Dictionary, Name, Object, PdfString};
 use crate::parser::{Item, Parser};
 
 /// Most operands kept for one operator; none takes more than 33. Extra ones
 /// are dropped from the front, since operators use the last ones.
 const MAX_OPERANDS: usize = 64;
+
+/// The short names an inline image may use for its entries.
+const SHORT_KEYS: [(&[u8], &str); 10] = [
+    (b"BPC", "BitsPerComponent"),
+    (b"CS", "ColorSpace"),
+    (b"D", "Decode"),
+    (b"DP", "DecodeParms"),
+    (b"F", "Filter"),
+    (b"H", "Height"),
+    (b"I", "Interpolate"),
+    (b"IM", "ImageMask"),
+    (b"L", "Length"),
+    (b"W", "Width"),
+];
+/// How much must look like text after the end of an inline image: its data
+/// may have the same letters by chance.
+const TEXT_AFTER_IMAGE: usize = 10;
 
 /// Reads the operators of a content stream one by one. What cannot be read
 /// is skipped, as other readers do: a page with one bad operator still shows.
@@ -24,12 +41,12 @@ impl<'a> Content<'a> {
     }
 
     /// The next operator, leaving its operands in `operands`; `None` at the
-    /// end. An inline image is one operator, `BI`, without operands.
+    /// end. An inline image is one operator, `BI`, with two operands: its
+    /// dictionary, with whole names, and a string with its data.
     pub fn next_operator(&mut self, operands: &mut Vec<Object>) -> Option<&'a [u8]> {
         let operator = self.next_keyword(operands)?;
         if operator == b"BI" {
-            self.skip_inline_image(operands);
-            operands.clear();
+            self.read_inline_image(operands);
         }
         Some(operator)
     }
@@ -52,32 +69,59 @@ impl<'a> Content<'a> {
         }
     }
 
-    /// Moves past `/Key value ... ID data EI`, or to the end without an `EI`.
-    fn skip_inline_image(&mut self, operands: &mut Vec<Object>) {
+    /// Reads `/Key value ... ID data EI`, to the end without an `EI`.
+    fn read_inline_image(&mut self, operands: &mut Vec<Object>) {
+        let mut dict = Dictionary::new();
         while let Some(word) = self.next_keyword(operands) {
+            let mut entries = operands.drain(..);
+            while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
+                if let Object::Name(key) = key {
+                    dict.insert(whole_name(key), value);
+                }
+            }
             if word == b"ID" {
                 break;
             }
         }
-        let start = self.parser.pos();
-        let end = self.bytes[start..]
-            .windows(3)
-            .enumerate()
-            .find(|(i, w)| {
-                let ends = self
-                    .bytes
-                    .get(start + i + 3)
-                    .is_none_or(|b| is_whitespace(*b));
-                is_whitespace(w[0]) && &w[1..] == b"EI" && ends
-            })
-            .map_or(self.bytes.len(), |(i, _)| start + i + 3);
-        self.parser.set_pos(end);
+        let rest = &self.bytes[self.parser.pos()..];
+        // The space before the mark is not data.
+        let (data_end, end) = image_end(rest, true)
+            .map(|mark| (mark - 1, mark + 2))
+            .or_else(|| image_end(rest, false).map(|mark| (mark, mark + 2)))
+            .unwrap_or((rest.len(), rest.len()));
+        // Neither is the one after `ID`.
+        let data = rest.get(1..data_end).unwrap_or(&[]);
+        self.parser.set_pos(self.parser.pos() + end);
+        operands.clear();
+        operands.push(Object::Dictionary(dict));
+        operands.push(Object::String(PdfString::new(data)));
     }
+}
+
+fn whole_name(key: Name) -> Name {
+    let known = SHORT_KEYS
+        .iter()
+        .find(|(short, _)| *short == key.as_bytes());
+    known.map_or(key, |(_, whole)| Name::from(*whole))
+}
+
+/// Where the `EI` that ends the data of an image is.
+fn image_end(bytes: &[u8], needs_space: bool) -> Option<usize> {
+    let is_end = |i: &usize| {
+        let after = &bytes[i + 2..];
+        let looks_like_text = |b: &u8| is_whitespace(*b) || (b' '..=b'~').contains(b);
+        (!needs_space || i.checked_sub(1).is_some_and(|i| is_whitespace(bytes[i])))
+            && after.first().is_none_or(|b| is_whitespace(*b))
+            && after.iter().take(TEXT_AFTER_IMAGE).all(looks_like_text)
+    };
+    let mut places = bytes.windows(2).enumerate();
+    std::iter::from_fn(|| places.find(|(_, word)| *word == b"EI").map(|(i, _)| i)).find(is_end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object::PdfString;
 
     /// Every operator of `content` and its operands.
     fn read(content: &[u8]) -> Vec<(String, Vec<Object>)> {
@@ -137,10 +181,44 @@ mod tests {
     fn an_inline_image_is_one_operator() {
         let image = b"q BI /W 2 /H 2 /BPC 8 ID \x01EI(\x02 EIx \xFF\nEI Q";
         assert_eq!(names(image), ["q", "BI", "Q"]);
-        assert_eq!(read(image)[1].1, []);
+        let operands = &read(image)[1].1;
+        assert_eq!(operands.len(), 2);
+        assert_eq!(operands[1], string(b"\x01EI(\x02 EIx \xFF"));
         assert_eq!(names(b"BI ID EI Q"), ["BI", "Q"]);
         assert_eq!(names(b"BI /W 1 ID abc EI"), ["BI"]);
         assert_eq!(names(b"BI /W 1 ID abc Q"), ["BI"]);
         assert_eq!(names(b"BI /W 1"), ["BI"]);
+    }
+
+    fn string(data: &[u8]) -> Object {
+        Object::String(PdfString::new(data))
+    }
+
+    #[test]
+    fn an_inline_image_has_a_dictionary_with_whole_names_and_its_data() {
+        let operands = &read(b"BI /W 2 /Height 3 /IM true /F [/Fl] ID ab\nEI")[0].1;
+        let [Object::Dictionary(dict), data] = &operands[..] else {
+            panic!("should be a dictionary and data: {operands:?}");
+        };
+        assert_eq!(dict.len(), 4);
+        assert_eq!(dict.get("Width"), Some(&Object::Integer(2)));
+        assert_eq!(dict.get("Height"), Some(&Object::Integer(3)));
+        assert_eq!(dict.get("ImageMask"), Some(&Object::Boolean(true)));
+        assert!(dict.get("Filter").is_some());
+        assert_eq!(data, &string(b"ab"));
+    }
+
+    #[test]
+    fn an_inline_image_ends_where_text_follows() {
+        let data = |content: &[u8]| read(content)[0].1[1].clone();
+        // The first mark is followed by more data.
+        assert_eq!(
+            data(b"BI ID a EI \x01\x02 b EI Q q"),
+            string(b"a EI \x01\x02 b")
+        );
+        // Some writers leave no space before the mark.
+        assert_eq!(data(b"BI ID abEI\nQ"), string(b"ab"));
+        assert_eq!(data(b"BI ID EI"), string(b""));
+        assert_eq!(data(b"BI ID abc"), string(b"abc"));
     }
 }

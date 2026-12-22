@@ -16,3 +16,4 @@ test-pdf = []
 
 [dependencies]
 miniz_oxide.workspace = true
+weezl.workspace = true

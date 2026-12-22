@@ -5,10 +5,13 @@ use miniz_oxide::inflate::core::inflate_flags::{
     TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
 };
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
+use weezl::{BitOrder, LzwStatus, decode::Decoder as LzwDecoder};
 
 use crate::ascii;
 use crate::error::{Error, ErrorKind, Result};
+use crate::image::{ImageCodec, ImageData, ImageFormat};
 use crate::object::{Dictionary, Object, Stream};
+use crate::run_length;
 
 /// Turns an entry of a stream dictionary into a direct object. A document
 /// follows references; an xref stream, read before any document exists and
@@ -28,6 +31,12 @@ pub(crate) enum Filter {
     AsciiHex,
     Ascii85,
     Flate(Predictor),
+    Lzw {
+        /// Whether codes grow one bit one code before they need to.
+        early_change: bool,
+        predictor: Predictor,
+    },
+    RunLength,
 }
 
 /// How rows were transformed before compression (ISO 32000-2 §7.4.4.4).
@@ -37,6 +46,13 @@ pub(crate) enum Predictor {
     /// PNG filters, one type byte per row; sizes already validated.
     Png {
         bytes_per_pixel: usize,
+        row_bytes: usize,
+    },
+    /// Each color is the difference with the pixel on its left.
+    Tiff {
+        colors: usize,
+        /// 1, 2, 4, 8 or 16.
+        bits: usize,
         row_bytes: usize,
     },
 }
@@ -67,7 +83,7 @@ impl Predictor {
         let invalid = || Error::new(0, ErrorKind::InvalidDecodeParms);
         match parms.predictor {
             1 => Ok(Predictor::None),
-            2 => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
+            2 => tiff_layout(parms).ok_or_else(invalid),
             10..=15 => png_layout(parms).ok_or_else(invalid),
             _ => Err(invalid()),
         }
@@ -88,14 +104,45 @@ pub(crate) fn decode_within(
     resolve: &Resolve,
     budget: &mut usize,
 ) -> Result<Vec<u8>> {
+    let filters = named_filters(stream, resolve)?;
+    decode_named(&stream.data, &filters, resolve, budget)
+}
+
+/// The data of `stream`, decoded up to a last filter that is an image format.
+pub(crate) fn decode_image(stream: &Stream, resolve: &Resolve) -> Result<ImageData> {
+    let filters = named_filters(stream, resolve)?;
+    let mut others = &filters[..];
+    let mut codec = None;
+    if let Some(((Object::Name(name), parms), before)) = filters.split_last()
+        && let Some(format) = ImageFormat::named(name.as_bytes())
+    {
+        others = before;
+        let parms = parms_dictionary(parms.as_ref(), resolve)?;
+        codec = Some(ImageCodec { format, parms });
+    }
+    let data = decode_named(&stream.data, others, resolve, &mut MAX_DECODED.clone())?;
+    Ok(ImageData { data, codec })
+}
+
+/// The name of each filter and its `/DecodeParms`.
+fn named_filters(stream: &Stream, resolve: &Resolve) -> Result<Vec<(Object, Option<Object>)>> {
     let names = one_or_many(stream.dict.get("Filter"), resolve)?;
     let parms = one_or_many(stream.dict.get("DecodeParms"), resolve)?;
-    let filters = names
+    let mut parms = parms.into_iter();
+    Ok(names.into_iter().map(|name| (name, parms.next())).collect())
+}
+
+fn decode_named(
+    data: &[u8],
+    filters: &[(Object, Option<Object>)],
+    resolve: &Resolve,
+    budget: &mut usize,
+) -> Result<Vec<u8>> {
+    let filters = filters
         .iter()
-        .enumerate()
-        .map(|(i, name)| filter(name, parms.get(i), resolve))
+        .map(|(name, parms)| filter(name, parms.as_ref(), resolve))
         .collect::<Result<Vec<_>>>()?;
-    decode(&stream.data, &filters, budget)
+    decode(data, &filters, budget)
 }
 
 /// `/Filter` and `/DecodeParms` hold one value or an array of them.
@@ -116,16 +163,26 @@ fn filter(name: &Object, parms: Option<&Object>, resolve: &Resolve) -> Result<Fi
         _ => b"",
     };
     match name {
-        b"FlateDecode" | b"Fl" => Ok(Filter::Flate(predictor(parms, resolve)?)),
+        b"FlateDecode" | b"Fl" => {
+            let parms = parms_dictionary(parms, resolve)?;
+            Ok(Filter::Flate(predictor(&parms, resolve)?))
+        }
+        b"LZWDecode" | b"LZW" => {
+            let parms = parms_dictionary(parms, resolve)?;
+            Ok(Filter::Lzw {
+                early_change: integer_entry(&parms, "EarlyChange", 1, resolve)? != 0,
+                predictor: predictor(&parms, resolve)?,
+            })
+        }
+        b"RunLengthDecode" | b"RL" => Ok(Filter::RunLength),
         b"ASCIIHexDecode" | b"AHx" => Ok(Filter::AsciiHex),
         b"ASCII85Decode" | b"A85" => Ok(Filter::Ascii85),
         _ => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
     }
 }
 
-fn predictor(parms: Option<&Object>, resolve: &Resolve) -> Result<Predictor> {
-    let dict = parms_dictionary(parms, resolve)?;
-    let int = |key: &str, default: i64| integer_entry(&dict, key, default, resolve);
+fn predictor(parms: &Dictionary, resolve: &Resolve) -> Result<Predictor> {
+    let int = |key: &str, default: i64| integer_entry(parms, key, default, resolve);
     let defaults = PredictorParms::default();
     Predictor::from_parms(PredictorParms {
         predictor: int("Predictor", defaults.predictor)?,
@@ -169,10 +226,16 @@ impl Filter {
         match self {
             Filter::AsciiHex => spend(Some(ascii::decode_hex(data)), budget),
             Filter::Ascii85 => spend(ascii::decode_85(data, *budget), budget),
+            Filter::RunLength => spend(run_length::decode(data, *budget), budget),
             Filter::Flate(predictor) => {
-                let (data, outcome) = inflate(data, *budget);
-                *budget -= data.len();
-                outcome?;
+                let data = spend_all(inflate(data, *budget), budget)?;
+                unpredict(data, predictor)
+            }
+            Filter::Lzw {
+                early_change,
+                predictor,
+            } => {
+                let data = spend_all(unpack_lzw(data, early_change, *budget), budget)?;
                 unpredict(data, predictor)
             }
         }
@@ -187,9 +250,32 @@ fn spend(data: Option<Vec<u8>>, budget: &mut usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// The PNG predictor for `parms`, if its sizes are valid: Colors 1-32,
-/// BitsPerComponent 1, 2, 4, 8 or 16, Columns >= 1, a row <= MAX_DECODED.
+/// Takes `data` from the budget, also if its outcome is an error.
+fn spend_all((data, outcome): (Vec<u8>, Result<()>), budget: &mut usize) -> Result<Vec<u8>> {
+    *budget -= data.len();
+    outcome.map(|()| data)
+}
+
 fn png_layout(parms: PredictorParms) -> Option<Predictor> {
+    let (colors, bits, row_bytes) = row_layout(parms)?;
+    Some(Predictor::Png {
+        bytes_per_pixel: (colors * bits).div_ceil(8),
+        row_bytes,
+    })
+}
+
+fn tiff_layout(parms: PredictorParms) -> Option<Predictor> {
+    let (colors, bits, row_bytes) = row_layout(parms)?;
+    Some(Predictor::Tiff {
+        colors,
+        bits,
+        row_bytes,
+    })
+}
+
+/// The colors, bits of each and bytes per row in `parms`, if valid: Colors
+/// 1-32, BitsPerComponent 1, 2, 4, 8 or 16, Columns >= 1, a row <= MAX_DECODED.
+fn row_layout(parms: PredictorParms) -> Option<(usize, usize, usize)> {
     let colors = u64::try_from(parms.colors)
         .ok()
         .filter(|c| (1..=MAX_COLORS).contains(c))?;
@@ -202,11 +288,7 @@ fn png_layout(parms: PredictorParms) -> Option<Predictor> {
         .map(|row_bits| row_bits.div_ceil(8))
         .and_then(|row_bytes| usize::try_from(row_bytes).ok())
         .filter(|row_bytes| *row_bytes <= MAX_DECODED)?;
-    let bytes_per_pixel = usize::try_from((colors * bits).div_ceil(8)).ok()?;
-    Some(Predictor::Png {
-        bytes_per_pixel,
-        row_bytes,
-    })
+    Some((colors as usize, bits as usize, row_bytes))
 }
 
 fn unpredict(data: Vec<u8>, predictor: Predictor) -> Result<Vec<u8>> {
@@ -216,7 +298,46 @@ fn unpredict(data: Vec<u8>, predictor: Predictor) -> Result<Vec<u8>> {
             bytes_per_pixel,
             row_bytes,
         } => unpredict_png(&data, bytes_per_pixel, row_bytes),
+        Predictor::Tiff {
+            colors,
+            bits,
+            row_bytes,
+        } => Ok(unpredict_tiff(data, colors, bits, row_bytes)),
     }
+}
+
+/// Undoes the differences between the pixels of each row.
+fn unpredict_tiff(mut data: Vec<u8>, colors: usize, bits: usize, row_bytes: usize) -> Vec<u8> {
+    for row in data.chunks_mut(row_bytes) {
+        for i in colors..row.len() * 8 / bits {
+            let value = sample(row, i, bits).wrapping_add(sample(row, i - colors, bits));
+            set_sample(row, i, bits, value);
+        }
+    }
+    data
+}
+
+/// The number `i` of a row of numbers of 1, 2, 4, 8 or 16 `bits`.
+fn sample(row: &[u8], i: usize, bits: usize) -> u16 {
+    match bits {
+        16 => u16::from_be_bytes([row[2 * i], row[2 * i + 1]]),
+        _ => {
+            let shift = 8 - bits - i * bits % 8;
+            u16::from(row[i * bits / 8] >> shift) & ((1 << bits) - 1)
+        }
+    }
+}
+
+/// Changes the number `i` of a row to the lowest `bits` of `value`.
+fn set_sample(row: &mut [u8], i: usize, bits: usize, value: u16) {
+    if bits == 16 {
+        row[2 * i..2 * i + 2].copy_from_slice(&value.to_be_bytes());
+        return;
+    }
+    let shift = 8 - bits - i * bits % 8;
+    let mask = ((1_u16 << bits) - 1) as u8;
+    let byte = &mut row[i * bits / 8];
+    *byte = *byte & !(mask << shift) | (value as u8 & mask) << shift;
 }
 
 /// Undoes PNG row filters. A partial last row, common in real files, is dropped.
@@ -288,21 +409,85 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
 fn inflate(data: &[u8], max_output: usize) -> (Vec<u8>, Result<()>) {
     let flags = TINFL_FLAG_PARSE_ZLIB_HEADER + TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
+    expand(
+        data,
+        max_output,
+        ErrorKind::InvalidFlate,
+        |data, out, written| {
+            let (status, read, produced) = decompress(&mut state, data, out, written, flags);
+            let progress = match status {
+                TINFLStatus::HasMoreOutput => Progress::Full,
+                TINFLStatus::Done | TINFLStatus::Adler32Mismatch => Progress::Done,
+                TINFLStatus::FailedCannotMakeProgress => Progress::Cut,
+                _ => Progress::Corrupt,
+            };
+            (read, produced, progress)
+        },
+    )
+}
+
+/// Like [`inflate`], for LZW. Corrupt data also gives what could be decoded.
+fn unpack_lzw(data: &[u8], early_change: bool, max_output: usize) -> (Vec<u8>, Result<()>) {
+    let mut state = if early_change {
+        LzwDecoder::with_tiff_size_switch(BitOrder::Msb, 8)
+    } else {
+        LzwDecoder::new(BitOrder::Msb, 8)
+    };
+    expand(
+        data,
+        max_output,
+        ErrorKind::InvalidLzw,
+        |data, out, written| {
+            let result = state.decode_bytes(data, &mut out[written..]);
+            let is_full = written + result.consumed_out == out.len();
+            let progress = match result.status {
+                Ok(LzwStatus::Done) => Progress::Done,
+                Ok(_) if is_full => Progress::Full,
+                Ok(LzwStatus::Ok) => Progress::More,
+                Ok(LzwStatus::NoProgress) | Err(_) => Progress::Cut,
+            };
+            (result.consumed_in, result.consumed_out, progress)
+        },
+    )
+}
+
+/// How a step of a decompressor ended.
+enum Progress {
+    /// It can go on.
+    More,
+    /// It needs a larger buffer.
+    Full,
+    Done,
+    /// The data ended too soon.
+    Cut,
+    Corrupt,
+}
+
+/// Runs `step` until the data ends, with a buffer that grows up to
+/// `max_output` bytes. Each step takes the data left, the buffer and how much
+/// of it is written, and says how much it read and wrote.
+fn expand(
+    data: &[u8],
+    max_output: usize,
+    failure: ErrorKind,
+    mut step: impl FnMut(&[u8], &mut [u8], usize) -> (usize, usize, Progress),
+) -> (Vec<u8>, Result<()>) {
     let mut out = vec![0; data.len().saturating_mul(2).min(max_output)];
     let (mut read, mut written) = (0, 0);
     let outcome = loop {
-        let (status, consumed, produced) =
-            decompress(&mut state, &data[read..], &mut out, written, flags);
+        let (consumed, produced, progress) = step(&data[read..], &mut out, written);
         read += consumed;
         written += produced;
-        match status {
-            TINFLStatus::HasMoreOutput if out.len() < max_output => {
-                out.resize(out.len().saturating_mul(2).min(max_output), 0);
+        match progress {
+            Progress::More => {}
+            Progress::Full if out.len() < max_output => {
+                let size = out.len().saturating_mul(2).clamp(1, max_output);
+                out.resize(size, 0);
             }
-            TINFLStatus::HasMoreOutput => break Err(Error::new(0, ErrorKind::DecodedTooLarge)),
-            TINFLStatus::Done | TINFLStatus::Adler32Mismatch => break Ok(()),
-            TINFLStatus::FailedCannotMakeProgress if written > 0 => break Ok(()),
-            _ => break Err(Error::new(0, ErrorKind::InvalidFlate)),
+            Progress::Full => break Err(Error::new(0, ErrorKind::DecodedTooLarge)),
+            Progress::Done => break Ok(()),
+            Progress::Cut if written > 0 => break Ok(()),
+            Progress::Cut | Progress::Corrupt => break Err(Error::new(0, failure)),
         }
     };
     out.truncate(written);
@@ -319,6 +504,85 @@ mod tests {
 
     fn zlib(data: &[u8]) -> Vec<u8> {
         compress_to_vec_zlib(data, 6)
+    }
+
+    const LZW: Filter = Filter::Lzw {
+        early_change: true,
+        predictor: Predictor::None,
+    };
+
+    #[test]
+    fn lzw_repeats_what_it_has_seen() {
+        // The example of the PDF specification.
+        let data = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
+        let expected = [45, 45, 45, 45, 45, 65, 45, 45, 45, 66];
+        assert_eq!(super::decode(&data, &[LZW], &mut 10), Ok(expected.into()));
+        let error = super::decode(&data, &[LZW], &mut 9).expect_err("too large");
+        assert_eq!(error.kind, ErrorKind::DecodedTooLarge);
+        // Cut short, it gives what there is.
+        assert_eq!(
+            super::decode(&data[..4], &[LZW], &mut 10),
+            Ok(vec![45, 45, 45])
+        );
+        let error = super::decode(b"", &[LZW], &mut 10).expect_err("nothing");
+        assert_eq!(error.kind, ErrorKind::InvalidLzw);
+    }
+
+    #[test]
+    fn lzw_codes_grow_one_code_early_unless_told_otherwise() {
+        use weezl::{BitOrder, encode::Encoder};
+        let data: Vec<u8> = (0..5000_u32).map(|i| (i * i / 7) as u8).collect();
+        for early_change in [true, false] {
+            let mut encoder = if early_change {
+                Encoder::with_tiff_size_switch(BitOrder::Msb, 8)
+            } else {
+                Encoder::new(BitOrder::Msb, 8)
+            };
+            let filter = Filter::Lzw {
+                early_change,
+                predictor: Predictor::None,
+            };
+            let encoded = encoder.encode(&data).expect("should encode");
+            assert_eq!(
+                super::decode(&encoded, &[filter], &mut 5000),
+                Ok(data.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn run_length_copies_and_repeats() {
+        let run = |data: &[u8], mut budget| super::decode(data, &[Filter::RunLength], &mut budget);
+        assert_eq!(
+            run(&[2, 1, 2, 3, 254, 9, 128, 7], 6),
+            Ok(vec![1, 2, 3, 9, 9, 9])
+        );
+        assert_eq!(run(&[4, 1, 2], 6), Ok(vec![1, 2]));
+        assert_eq!(run(&[254], 6), Ok(vec![]));
+        let error = run(&[2, 1, 2, 3, 254, 9], 5).expect_err("too large");
+        assert_eq!(error.kind, ErrorKind::DecodedTooLarge);
+    }
+
+    #[test]
+    fn the_tiff_predictor_adds_the_pixel_on_the_left() {
+        let undo = |colors, bits_per_component, columns, data: &[u8]| {
+            let predictor = Predictor::from_parms(PredictorParms {
+                predictor: 2,
+                colors,
+                bits_per_component,
+                columns,
+            })?;
+            unpredict(data.to_vec(), predictor)
+        };
+        // Two rows of two pixels with two colors.
+        assert_eq!(
+            undo(2, 8, 2, &[1, 2, 255, 3, 10, 20, 1, 1]),
+            Ok(vec![1, 2, 0, 5, 10, 20, 11, 21])
+        );
+        assert_eq!(undo(1, 16, 2, &[0, 255, 0, 1]), Ok(vec![0, 255, 1, 0]));
+        assert_eq!(undo(1, 4, 4, &[0x1F, 0x2F]), Ok(vec![0x10, 0x21]));
+        assert_eq!(undo(1, 1, 8, &[0b1100_1000]), Ok(vec![0b1000_1111]));
+        assert!(undo(1, 3, 8, &[]).is_err());
     }
 
     #[test]
@@ -510,11 +774,10 @@ mod tests {
             Predictor::from_parms(PredictorParms::default()),
             Ok(Predictor::None)
         );
-        for png_type in 10..=15 {
-            assert!(Predictor::from_parms(parms(png_type)).is_ok(), "{png_type}");
+        for known in [2, 10, 11, 12, 13, 14, 15] {
+            assert!(Predictor::from_parms(parms(known)).is_ok(), "{known}");
         }
         let kind = |parms| Predictor::from_parms(parms).expect_err("should fail").kind;
-        assert_eq!(kind(parms(2)), ErrorKind::UnsupportedFilter);
         for invalid in [0, 3, 9, 16] {
             assert_eq!(
                 kind(parms(invalid)),

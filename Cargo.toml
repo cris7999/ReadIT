@@ -19,6 +19,8 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Pure Rust, no unsafe: inflates FlateDecode streams.
 miniz_oxide = "0.9.1"
+# Decodes LZWDecode streams; forbids unsafe code.
+weezl = "0.2.1"
 # Writes PNG files; forbids unsafe code.
 png = "0.18.1"
 # Which characters the codes of Asian fonts are; forbids unsafe code.
