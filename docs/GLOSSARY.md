@@ -73,5 +73,10 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **CMap / CID** | En fuentes con códigos de varios bytes, el CMap convierte cada código en un CID, el número de carácter que lleva al glifo. |
 | **Standard fonts** | Las 14 fuentes que un PDF puede usar sin incluirlas (Helvetica, Times, Courier…). ReadIT lleva equivalentes, que también sustituyen a las que faltan. |
 | **Type 3 font** | Fuente cuyas letras son trozos de contenido, como un form. |
+| **Image codec** | Formato que solo usan las imágenes: JPEG, JPEG 2000, JBIG2 o fax. Cada uno lo lee una biblioteca, detrás de un *trait*. |
+| **Sample** | Cada uno de los números de un píxel, antes de ser un color. |
+| **Picture** | Imagen lista para dibujar: colores y, si la tiene, opacidad. |
+| **Stencil** | Imagen de un bit que dice dónde pintar con el color actual (`/ImageMask`). |
+| **Palette** | Lista numerada de colores (`Indexed`); cada píxel guarda solo el número. |
 | **Rasterizer** | Componente que convierte la display list en píxeles. En ReadIT está detrás de un *trait*. |
 | **Tile** | Fragmento rectangular de una página rasterizada que se sube a la GPU como textura. |

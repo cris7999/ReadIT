@@ -218,13 +218,7 @@ impl Palette {
         };
         let base = ColorSpace::direct(doc, &doc.resolve(base).ok()?);
         let last = number(&doc.resolve(last).ok()?)?.clamp(0.0, 255.0) as usize;
-        let mut bytes = match doc.stream(colors) {
-            Ok(Some(stream)) => doc.decode_stream(&stream).ok()?,
-            _ => match doc.resolve(colors).ok()? {
-                Object::String(colors) => colors.as_bytes().to_vec(),
-                _ => return None,
-            },
-        };
+        let mut bytes = string_or_stream(doc, colors)?;
         let components = base.components()?;
         bytes.resize((last + 1) * components, 0);
         let ranges = base.ranges(8);
@@ -238,6 +232,16 @@ impl Palette {
             colors: bytes.chunks(components).map(color).collect::<Option<_>>()?,
             is_approximate: base.is_approximate(),
         })
+    }
+}
+
+fn string_or_stream(doc: &Document, object: &Object) -> Option<Vec<u8>> {
+    if let Ok(Some(stream)) = doc.stream(object) {
+        return doc.decode_stream(&stream).ok();
+    }
+    match doc.resolve(object) {
+        Ok(Object::String(string)) => Some(string.as_bytes().to_vec()),
+        _ => None,
     }
 }
 

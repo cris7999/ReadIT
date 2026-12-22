@@ -66,6 +66,19 @@ struct Jpeg {
     is_rgb: bool,
 }
 
+impl Jpeg {
+    /// The space to decode to an image in `space`.
+    fn output_space(&self, space: JpegSpace) -> JpegSpace {
+        match space {
+            JpegSpace::Luma => JpegSpace::Luma,
+            JpegSpace::CMYK | JpegSpace::YCCK => JpegSpace::CMYK,
+            // Without conversion.
+            JpegSpace::YCbCr if self.is_rgb => JpegSpace::YCbCr,
+            _ => JpegSpace::RGB,
+        }
+    }
+}
+
 impl Decoder for Jpeg {
     fn decode(&self, data: &[u8], limit: usize) -> Option<Decoded> {
         let max_side = usize::from(u16::MAX);
@@ -75,13 +88,7 @@ impl Decoder for Jpeg {
             .set_max_height(max_side);
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
         decoder.decode_headers().ok()?;
-        let space = match decoder.input_colorspace()? {
-            JpegSpace::Luma => JpegSpace::Luma,
-            JpegSpace::CMYK | JpegSpace::YCCK => JpegSpace::CMYK,
-            // Without conversion.
-            JpegSpace::YCbCr if self.is_rgb => JpegSpace::YCbCr,
-            _ => JpegSpace::RGB,
-        };
+        let space = self.output_space(decoder.input_colorspace()?);
         decoder.set_options(options.jpeg_set_out_colorspace(space));
         decoder.output_buffer_size().filter(|size| *size <= limit)?;
         let values = decoder.decode().ok()?;
@@ -117,47 +124,55 @@ impl Decoder for Jpeg2000 {
         let mut context = hayro_jpeg2000::DecoderContext::default();
         let decoded = image.decode(&mut context).ok()?;
         if self.is_palette {
-            let [numbers, ..] = decoded.components() else {
-                return None;
-            };
-            let samples = Samples {
-                width,
-                height,
-                components: 1,
-                bits: u32::from(numbers.bit_depth()).min(8),
-                values: numbers.samples().iter().map(|n| *n as u8).collect(),
-            };
-            return (samples.values.len() == width * height).then(|| samples.into());
+            let numbers = decoded.components().first()?;
+            return numbers_of_colors(numbers, width, height).map(Decoded::from);
         }
         let channels = decoded.components().len();
         let values = decoded.data_u8().ok()?;
         (values.len() == width * height * channels && channels > 0).then_some(())?;
-        if !image.has_alpha() || channels < 2 {
-            let samples = Samples {
-                width,
-                height,
-                components: channels,
-                bits: 8,
-                values,
-            };
-            return Some(samples.into());
+        let samples = Samples {
+            width,
+            height,
+            components: channels,
+            bits: 8,
+            values,
+        };
+        if image.has_alpha() && channels > 1 {
+            Some(split_alpha(&samples))
+        } else {
+            Some(samples.into())
         }
-        // The opacity comes last.
-        let split = |pixel: &[u8]| pixel[channels - 1];
-        let alpha = values.chunks_exact(channels).map(split).collect();
-        let colors = values
-            .chunks_exact(channels)
-            .flat_map(|pixel| &pixel[..channels - 1]);
-        Some(Decoded {
-            samples: Samples {
-                width,
-                height,
-                components: channels - 1,
-                bits: 8,
-                values: colors.copied().collect(),
-            },
-            alpha: Raster::new(width, height, alpha),
-        })
+    }
+}
+
+fn numbers_of_colors(
+    numbers: &hayro_jpeg2000::ComponentData,
+    width: usize,
+    height: usize,
+) -> Option<Samples> {
+    let samples = Samples {
+        width,
+        height,
+        components: 1,
+        bits: u32::from(numbers.bit_depth()).min(8),
+        values: numbers.samples().iter().map(|n| *n as u8).collect(),
+    };
+    (samples.values.len() == width * height).then_some(samples)
+}
+
+/// Takes the last component of each pixel as its opacity.
+fn split_alpha(samples: &Samples) -> Decoded {
+    let colors = samples.components - 1;
+    let values = samples.pixels().flat_map(|pixel| &pixel[..colors]);
+    Decoded {
+        alpha: samples.map(|pixel| pixel[colors]),
+        samples: Samples {
+            width: samples.width,
+            height: samples.height,
+            components: colors,
+            bits: samples.bits,
+            values: values.copied().collect(),
+        },
     }
 }
 

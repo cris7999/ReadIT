@@ -478,11 +478,17 @@ mod tests {
         let doc = open(two_objects());
         let zlib = miniz_oxide::deflate::compress_to_vec_zlib(b"data", 6);
         let twice = miniz_oxide::deflate::compress_to_vec_zlib(&zlib, 6);
+        let mut encoder = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+        let lzw = encoder.encode(b"data").expect("should encode");
         let cases = [
             ("<< >>", b"data".to_vec()),
             ("<< /Filter /FlateDecode >>", zlib.clone()),
             ("<< /Filter /Fl >>", zlib.clone()),
             ("<< /Filter [/FlateDecode /Fl] >>", twice),
+            ("<< /Filter /AHx >>", b"64617461".to_vec()),
+            ("<< /Filter /RunLengthDecode >>", b"\x03data".to_vec()),
+            ("<< /Filter /LZWDecode >>", lzw.clone()),
+            ("<< /Filter /LZW /DecodeParms << /EarlyChange 0 >> >>", lzw),
         ];
         for (dict, data) in cases {
             assert_eq!(

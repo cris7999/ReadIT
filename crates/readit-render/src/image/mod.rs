@@ -86,8 +86,8 @@ impl Source {
         let decode = number_array(doc, &entry(doc, &stream.dict, "Decode"))
             .filter(|numbers| numbers.len() >= 2 * ranges.len())
             .map(|numbers| {
-                let pairs = numbers.chunks_exact(2).take(ranges.len());
-                pairs.map(|pair| (pair[0] as f32, pair[1] as f32)).collect()
+                let pairs = numbers.as_chunks::<2>().0.iter().take(ranges.len());
+                pairs.map(|[from, to]| (*from as f32, *to as f32)).collect()
             });
         Some(Self {
             decode: decode.unwrap_or(ranges),
@@ -105,12 +105,8 @@ impl Source {
         limit: usize,
     ) -> Option<Raster<1>> {
         let mask = |key| doc.stream(dict.get(key)?).ok()?;
-        let soft = |mask| match Source::read(doc, &mask, resources, limit)?.into_colors()? {
-            Colors::Gray(alpha) => Some(alpha),
-            Colors::Rgb(_) => None,
-        };
         if let Some(mask) = mask("SMask") {
-            return soft(mask);
+            return read_soft_mask(doc, &mask, resources, limit);
         }
         if number(&entry(doc, dict, "SMaskInData")).is_some_and(|kind| kind > 0.0) {
             return self.decoded.alpha.clone();
@@ -119,7 +115,7 @@ impl Source {
             return if is_stencil(doc, &mask) {
                 read_stencil(doc, &mask, limit)
             } else {
-                soft(mask)
+                read_soft_mask(doc, &mask, resources, limit)
             };
         }
         let hidden = number_array(doc, &entry(doc, dict, "Mask"))?;
@@ -144,6 +140,19 @@ impl Source {
 
     fn into_colors(self) -> Option<Colors> {
         self.decoded.samples.into_colors(&self.space, &self.decode)
+    }
+}
+
+/// An image in grays that says how opaque each part of another one is.
+fn read_soft_mask(
+    doc: &Document,
+    mask: &Stream,
+    resources: &Resources,
+    limit: usize,
+) -> Option<Raster<1>> {
+    match Source::read(doc, mask, resources, limit)?.into_colors()? {
+        Colors::Gray(alpha) => Some(alpha),
+        Colors::Rgb(_) => None,
     }
 }
 

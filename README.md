@@ -3,8 +3,9 @@
 Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
-> Estado: **M4 — hecho**. La ventana abre un PDF, se desplaza por sus páginas y
-> hace zoom, y ya muestra el texto. Las imágenes llegan en M5.
+> Estado: **M5 — hecho**. La ventana abre un PDF, se desplaza por sus páginas y
+> hace zoom, y muestra el texto y las imágenes. Lo siguiente es M6, el
+> rendimiento.
 
 ## Arquitectura
 
@@ -36,14 +37,16 @@ detrás de interfaces que permiten sustituirlos.
 - **PDF cifrados:** leerlos y descifrarlos (`/Encrypt`, con contraseña o con la
   contraseña vacía). Hoy `readit` solo avisa de que el archivo está cifrado.
 - **Dibujo:** patrones, sombreados, modos de fusión, máscaras y colores exactos
-  (tintas planas, `Indexed`, `Lab`, perfiles ICC). Hoy `readit render` avisa de
+  (tintas planas, funciones de transferencia, perfiles ICC). Hoy `readit render` avisa de
   lo que falta en cada página.
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
 - **Zoom muy alto:** a partir de 8192 píxeles por lado la página se estira en vez
   de dibujarse de nuevo; los mosaicos llegan en M6.
 - **Páginas trampa:** hay topes de trabajo y de memoria, pero una hecha a propósito
   con millones de letras o líneas aún puede tardar unos 25 s y ocupar 1,2 GB (M6).
-- **Filtros:** LZW y RunLength.
+- **Filtros:** Brotli.
+- **Imágenes:** colores CMYK algo más vivos de lo debido, `/Matte` (bordes ya
+  mezclados con un fondo) y `/Interpolate` (siempre decide ReadIT).
 - **Fuentes que no vienen en el archivo:** se usa una parecida de las 14 básicas,
   y la ventana avisa. Faltan las letras chinas, japonesas y coreanas, para las
   que habría que usar las fuentes del sistema.
@@ -97,8 +100,8 @@ CreationDate:   2024-04-01 11:58:12 UTC
 
 Lee tablas `xref` clásicas, *cross-reference streams* y *object streams*
 (PDF 1.5+), archivos con actualizaciones incrementales e híbridos
-(`/XRefStm`), y los filtros FlateDecode (con predictores PNG), ASCIIHex y
-ASCII85. Si la `xref` está rota, la reconstruye buscando los objetos por todo el
+(`/XRefStm`), los filtros FlateDecode y LZW (con predictores PNG y TIFF), RunLength,
+ASCIIHex y ASCII85, e imágenes JPEG, JPEG 2000, JBIG2 y de fax (CCITT). Si la `xref` está rota, la reconstruye buscando los objetos por todo el
 archivo. Todavía no
 descifra PDFs cifrados: lo indica y no muestra sus metadatos.
 

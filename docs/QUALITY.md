@@ -69,10 +69,17 @@ sobre las funciones de más riesgo (`-F`), para no frenar el trabajo.
 ejecutan entera sin pantalla (`egui::Context::run_ui`), con teclas y archivos de
 verdad; además se comprobó en la pantalla de WSL.
 
+**Estado al cerrar M5 (2026-12-22):** tres funciones quedan por encima de CRAP
+10: `filter` (14,0) y `Jpeg2000::decode` (13,0), con el 100 % cubierto, y
+`Painter::draw` (10,5). La primera y la última son un `match` con una línea por
+caso; la otra es una lista de comprobaciones de los datos. No se han pasado
+mutantes por el código de M5.
+
 **Estado al cerrar M4 (2026-12-22):** dos funciones quedan en CRAP 10,0 justo, con
 el 100 % cubierto: las que dan nombre a cada `Skipped`. Son un `match` con una
 línea por caso; partirlo quitaría la comprobación de que no falta ninguno.
-Las fuentes mínimas de los tests las genera `scripts/make_test_fonts.py`.
+Las fuentes mínimas de los tests las genera `scripts/make_test_fonts.py`, y las
+imágenes, `scripts/make_test_images.py`.
 
 ## Corpus de PDF reales
 
@@ -95,6 +102,13 @@ Para probar la reconstrucción de la `xref` se quita además el `startxref` a lo
 Se dibuja la página 1 de cada archivo a 72 ppp con `readit render` y con PDFium
 (`pypdfium2`), quitándole a PDFium las imágenes y los sombreados, que ReadIT
 todavía no dibuja.
+
+**Con imágenes (M5, 2026-12-22):** PDFium ya solo se dibuja sin sombreados. 1085
+páginas comparadas; en 646 la diferencia media es de 1 o menos sobre 255, y en
+825 de 3 o menos. Ningún cierre ni cuelgue, tampoco en las páginas 2 a 9. Queda
+fuera `jpx_numcomps.pdf`, con el que se cuelga PDFium. Las diferencias grandes
+que quedan son de patrones, fusión, máscaras de transparencia, tintas planas y
+funciones de transferencia, y de CMYK, que ReadIT convierte sin perfil.
 
 **Con texto (M4, 2026-12-22):** 1086 páginas comparadas; en 684 la diferencia
 media es de 1 o menos sobre 255, y en 847 de 3 o menos. Ningún cierre ni cuelgue,

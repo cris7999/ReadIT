@@ -76,7 +76,8 @@ impl Source<'_> {
                 }
                 if let Some(alpha) = &picture.alpha {
                     let alpha = alpha.resized(size.0, size.1);
-                    for (pixel, alpha) in rgba.chunks_exact_mut(4).zip(alpha.bytes()) {
+                    for (pixel, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha.bytes())
+                    {
                         pixel[3] = *alpha;
                     }
                 }
@@ -106,6 +107,15 @@ pub(super) struct SourceSize {
     width: usize,
     height: usize,
     is_stencil: bool,
+}
+
+impl SourceSize {
+    /// Whether it may be a letter, drawn with this width and height.
+    fn may_be_letter(self, width: f64, height: f64) -> bool {
+        // One pixel alone is a rectangle.
+        let has_shape = self.width > 1 && self.height > 1;
+        self.is_stencil && has_shape && width.abs().max(height.abs()) < LETTER
+    }
 }
 
 /// Where a picture goes.
@@ -178,12 +188,7 @@ fn whole_pixels(matrix: &Matrix, source: SourceSize) -> Option<Matrix> {
     let is_upright = b.abs() < STRAIGHT && c.abs() < STRAIGHT;
     let is_turned = a.abs() < STRAIGHT && d.abs() < STRAIGHT;
     let (width, height) = if is_upright { (a, d) } else { (c, b) };
-    let may_be_letter = source.is_stencil
-        && source.width > 1
-        && source.height > 1
-        && width.abs() < LETTER
-        && height.abs() < LETTER;
-    if !(is_upright || is_turned) || may_be_letter {
+    if !(is_upright || is_turned) || source.may_be_letter(width, height) {
         return None;
     }
     let (x, width) = whole_side(e, width);
