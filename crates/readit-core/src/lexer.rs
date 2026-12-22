@@ -45,7 +45,7 @@ fn named_escape(letter: u8) -> Option<u8> {
     }
 }
 
-fn hex_value(b: u8) -> Option<u8> {
+pub(crate) fn hex_value(b: u8) -> Option<u8> {
     char::from(b)
         .to_digit(16)
         .and_then(|d| u8::try_from(d).ok())

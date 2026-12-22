@@ -6,6 +6,7 @@ use miniz_oxide::inflate::core::inflate_flags::{
 };
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
+use crate::ascii;
 use crate::error::{Error, ErrorKind, Result};
 use crate::object::{Dictionary, Object, Stream};
 
@@ -24,6 +25,8 @@ const MAX_COLORS: u64 = 32;
 /// A filter of `/Filter` that ReadIT can apply, with its parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Filter {
+    AsciiHex,
+    Ascii85,
     Flate(Predictor),
 }
 
@@ -108,10 +111,14 @@ fn one_or_many(entry: Option<&Object>, resolve: &Resolve) -> Result<Vec<Object>>
 
 /// The filter `name` names, with its `/DecodeParms` entry `parms`.
 fn filter(name: &Object, parms: Option<&Object>, resolve: &Resolve) -> Result<Filter> {
+    let name = match name {
+        Object::Name(name) => name.as_bytes(),
+        _ => b"",
+    };
     match name {
-        Object::Name(name) if matches!(name.as_bytes(), b"FlateDecode" | b"Fl") => {
-            Ok(Filter::Flate(predictor(parms, resolve)?))
-        }
+        b"FlateDecode" | b"Fl" => Ok(Filter::Flate(predictor(parms, resolve)?)),
+        b"ASCIIHexDecode" | b"AHx" => Ok(Filter::AsciiHex),
+        b"ASCII85Decode" | b"A85" => Ok(Filter::Ascii85),
         _ => Err(Error::new(0, ErrorKind::UnsupportedFilter)),
     }
 }
@@ -150,9 +157,20 @@ fn integer_entry(dict: &Dictionary, key: &str, default: i64, resolve: &Resolve) 
 
 /// Applies `filters` in order to `data`; see [`decode_within`].
 fn decode(data: &[u8], filters: &[Filter], budget: &mut usize) -> Result<Vec<u8>> {
+    let too_large = || Error::new(0, ErrorKind::DecodedTooLarge);
     let mut decoded = data.to_vec();
     for filter in filters {
         decoded = match filter {
+            Filter::AsciiHex => {
+                let data = ascii::decode_hex(&decoded);
+                *budget = budget.checked_sub(data.len()).ok_or_else(too_large)?;
+                data
+            }
+            Filter::Ascii85 => {
+                let data = ascii::decode_85(&decoded, *budget).ok_or_else(too_large)?;
+                *budget -= data.len();
+                data
+            }
             Filter::Flate(predictor) => {
                 let (data, outcome) = inflate(&decoded, *budget);
                 *budget -= data.len();
@@ -324,6 +342,31 @@ mod tests {
 
     fn decode(data: &[u8], filters: &[Filter], mut max_output: usize) -> Result<Vec<u8>> {
         super::decode(data, filters, &mut max_output)
+    }
+
+    #[test]
+    fn text_filters_are_applied_by_their_names() {
+        let decoded = |filter: &str, data: &[u8]| {
+            let dict = format!("<< /Filter {filter} >>");
+            let Ok(Object::Dictionary(dict)) = crate::parser::parse_object(dict.as_bytes()) else {
+                panic!("valid dictionary");
+            };
+            let data = data.to_vec();
+            decode_stream(&Stream { dict, data }, &|object| Ok(object.clone()))
+        };
+        for name in ["/ASCIIHexDecode", "/AHx", "[/AHx /AHx]"] {
+            let data = if name.starts_with('[') {
+                &b"3432>"[..]
+            } else {
+                b"42>"
+            };
+            assert_eq!(decoded(name, data), Ok(b"B".to_vec()), "{name}");
+        }
+        for name in ["/ASCII85Decode", "/A85"] {
+            assert_eq!(decoded(name, b"87cUR~>"), Ok(b"Hell".to_vec()), "{name}");
+        }
+        let error = super::decode(b"zz", &[Filter::Ascii85], &mut 7).expect_err("too large");
+        assert_eq!(error.kind, ErrorKind::DecodedTooLarge);
     }
 
     #[test]
