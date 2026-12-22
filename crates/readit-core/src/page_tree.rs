@@ -33,7 +33,10 @@ pub(crate) fn collect_pages(doc: &Document) -> Result<Vec<Page>> {
                 let kids = kid_ids(doc, id, kids)?;
                 pending.extend(kids.into_iter().rev().map(|kid| (kid, attributes.clone())));
             }
-            None => pages.push(leaf(doc, id, attributes)?),
+            None => {
+                let contents = node.get("Contents").cloned().unwrap_or(Object::Null);
+                pages.push(leaf(doc, id, attributes, contents)?);
+            }
         }
     }
     Ok(pages)
@@ -135,9 +138,14 @@ fn number(object: &Object) -> Option<f64> {
 }
 
 /// The page `id`, from what it inherited and set itself.
-fn leaf(doc: &Document, id: ObjectId, attributes: Inherited) -> Result<Page> {
+fn leaf(doc: &Document, id: ObjectId, attributes: Inherited, contents: Object) -> Result<Page> {
     let media_box = attributes.media_box.unwrap_or(Rect::US_LETTER);
-    let crop_box = attributes.crop_box.unwrap_or(media_box);
+    // Like other readers, a crop box that shares nothing with the page is
+    // ignored.
+    let crop_box = attributes
+        .crop_box
+        .and_then(|crop_box| crop_box.intersection(&media_box))
+        .unwrap_or(media_box);
     let resources = match attributes.resources {
         None => Dictionary::new(),
         Some(resources) => match doc.resolve(&resources)? {
@@ -153,6 +161,7 @@ fn leaf(doc: &Document, id: ObjectId, attributes: Inherited) -> Result<Page> {
         crop_box,
         rotation,
         resources,
+        contents,
     })
 }
 
@@ -313,6 +322,24 @@ mod tests {
             "100",
         ]);
         assert_eq!(pages[0].media_box, rect(0.0, 0.0, 100.0, 200.0));
+    }
+
+    #[test]
+    fn the_crop_box_stays_inside_the_media_box() {
+        let crop_box = |crop: &str| {
+            let page = format!("<< /Type /Page /MediaBox [0 0 100 200] /CropBox {crop} >>");
+            pages(&[CATALOG, "<< /Type /Pages /Kids [3 0 R] >>", &page])[0].crop_box
+        };
+        assert_eq!(crop_box("[-10 20 50 900]"), rect(0.0, 20.0, 50.0, 200.0));
+        let whole = rect(0.0, 0.0, 100.0, 200.0);
+        for outside_or_flat in [
+            "[100 0 300 200]",
+            "[0 200 100 300]",
+            "[5 5 5 90]",
+            "[5 5 90 5]",
+        ] {
+            assert_eq!(crop_box(outside_or_flat), whole, "{outside_or_flat}");
+        }
     }
 
     #[test]

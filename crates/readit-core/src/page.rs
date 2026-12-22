@@ -1,6 +1,6 @@
 //! Pages and their geometry (ISO 32000-2 §7.7.3.3, §14.11.2).
 
-use crate::object::{Dictionary, ObjectId};
+use crate::object::{Dictionary, Object, ObjectId};
 
 /// One page, with the attributes it inherits from the page tree applied.
 /// A plain value: its boxes and rotation are valid by construction.
@@ -10,11 +10,15 @@ pub struct Page {
     pub id: ObjectId,
     /// The physical size of the page.
     pub media_box: Rect,
-    /// The visible part of the page; the media box when the file sets none.
+    /// The visible part of the page, always inside the media box; the whole
+    /// media box when the file sets none.
     pub crop_box: Rect,
     pub rotation: Rotation,
     /// Fonts, images and other resources the content uses; empty if none.
     pub resources: Dictionary,
+    /// `/Contents` as written: a stream or an array of them, by reference.
+    /// Read it with [`Document::page_content`](crate::document::Document::page_content).
+    pub contents: Object,
 }
 
 /// A rectangle in default user space units, with `left <= right` and
@@ -50,6 +54,17 @@ impl Rect {
             right: x0.max(x1),
             top: y0.max(y1),
         })
+    }
+
+    /// The part both rectangles share, or `None` if it has no area.
+    pub fn intersection(&self, other: &Rect) -> Option<Rect> {
+        let shared = Rect {
+            left: self.left.max(other.left),
+            bottom: self.bottom.max(other.bottom),
+            right: self.right.min(other.right),
+            top: self.top.min(other.top),
+        };
+        (shared.left < shared.right && shared.bottom < shared.top).then_some(shared)
     }
 
     pub fn left(&self) -> f64 {

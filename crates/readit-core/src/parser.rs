@@ -26,6 +26,12 @@ pub fn parse_indirect(bytes: &[u8], offset: usize) -> Result<(ObjectId, Indirect
     Ok((id, value))
 }
 
+/// What a content stream is made of.
+pub(crate) enum Item<'a> {
+    Object(Object),
+    Keyword(&'a [u8]),
+}
+
 pub(crate) struct Parser<'a> {
     bytes: &'a [u8],
     lexer: Lexer<'a>,
@@ -111,6 +117,23 @@ impl<'a> Parser<'a> {
             pos += 1;
         }
         pos
+    }
+
+    pub(crate) fn set_pos(&mut self, pos: usize) {
+        self.lexer.set_pos(pos);
+    }
+
+    /// The next object or keyword of a content stream, or `None` at the end.
+    pub(crate) fn item(&mut self) -> Result<Option<Item<'a>>> {
+        self.lexer.skip_whitespace_and_comments();
+        let start = self.lexer.pos();
+        Ok(match self.lexer.next_token()? {
+            None => None,
+            Some(Token::Keyword(word)) => {
+                Some(keyword(start, word).map_or(Item::Keyword(word), Item::Object))
+            }
+            Some(token) => Some(Item::Object(self.object_from(start, token, MAX_DEPTH)?)),
+        })
     }
 
     pub(crate) fn object(&mut self) -> Result<Object> {

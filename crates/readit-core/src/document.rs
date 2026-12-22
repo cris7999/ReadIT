@@ -229,6 +229,51 @@ impl Document {
         collect_pages(self)
     }
 
+    /// The content stream of `page`: what draws it. The parts of a split
+    /// content are joined by a line break, as the format says.
+    pub fn page_content(&self, page: &Page) -> Result<Vec<u8>> {
+        self.joined_content(&page.contents, filter::MAX_DECODED)
+    }
+
+    /// The streams of `/Contents`, joined; at most `max_size` bytes, since
+    /// a small file may name the same large stream many times.
+    fn joined_content(&self, contents: &Object, max_size: usize) -> Result<Vec<u8>> {
+        let mut joined = Vec::new();
+        for part in self.content_parts(contents)? {
+            let Some(stream) = self.stream(&part)? else {
+                continue;
+            };
+            joined.extend(self.decode_stream(&stream)?);
+            joined.push(b'\n');
+            if joined.len() > max_size {
+                return Err(Error::new(0, ErrorKind::DecodedTooLarge));
+            }
+        }
+        Ok(joined)
+    }
+
+    /// `/Contents` is one stream or an array, direct or not, of them.
+    fn content_parts(&self, contents: &Object) -> Result<Vec<Object>> {
+        if self.stream(contents)?.is_some() {
+            return Ok(vec![contents.clone()]);
+        }
+        Ok(match self.resolve(contents)? {
+            Object::Array(parts) => parts,
+            _ => Vec::new(),
+        })
+    }
+
+    /// The stream `object` refers to, or `None` if it is anything else.
+    pub fn stream(&self, object: &Object) -> Result<Option<Stream>> {
+        let Object::Reference(id) = object else {
+            return Ok(None);
+        };
+        Ok(match self.get(*id)? {
+            Some(IndirectValue::Stream(stream)) => Some(stream),
+            _ => None,
+        })
+    }
+
     /// The data of `stream`, with its `/Filter` chain applied.
     pub fn decode_stream(&self, stream: &Stream) -> Result<Vec<u8>> {
         filter::decode_stream(stream, &|object| self.resolve(object))
@@ -526,6 +571,37 @@ mod tests {
         let pages = doc.pages().expect("should have pages");
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].id, ObjectId::new(3, 0));
+    }
+
+    #[test]
+    fn page_content_joins_its_streams() {
+        let content = |contents: &str| {
+            let page = format!("<< /Type /Page {contents} >>");
+            let doc = open(pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                &page,
+                "<< /Length 1 >>\nstream\nq\nendstream",
+                "<< /Length 1 >>\nstream\nQ\nendstream",
+                "[4 0 R 5 0 R]",
+            ]));
+            let pages = doc.pages().expect("should have a page");
+            doc.page_content(&pages[0]).expect("should have content")
+        };
+        assert_eq!(content("/Contents 4 0 R"), b"q\n");
+        assert_eq!(content("/Contents [4 0 R 9 0 R 5 0 R]"), b"q\nQ\n");
+        assert_eq!(content("/Contents 6 0 R"), b"q\nQ\n");
+        assert_eq!(content(""), b"");
+    }
+
+    #[test]
+    fn joined_content_has_a_size_limit() {
+        let doc = open(pdf(&["<< /Length 3 >>\nstream\nabc\nendstream"]));
+        let part = Object::Reference(ObjectId::new(1, 0));
+        let twice = Object::Array(vec![part.clone(), part]);
+        assert_eq!(doc.joined_content(&twice, 8), Ok(b"abc\nabc\n".to_vec()));
+        let error = doc.joined_content(&twice, 7).expect_err("8 bytes");
+        assert_eq!(error.kind, ErrorKind::DecodedTooLarge);
     }
 
     #[test]
