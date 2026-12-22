@@ -7,7 +7,41 @@ use crate::display_list::DisplayList;
 /// Turns display lists into pixels.
 pub trait Rasterizer {
     /// Draws the whole page on white, with `scale` pixels per point.
-    fn render(&mut self, list: &DisplayList, scale: f64) -> Result<Image, ImageTooLarge>;
+    fn render(&mut self, list: &DisplayList, scale: f64) -> Result<Image, ImageTooLarge> {
+        let (width, height) = image_size(list.width, list.height, scale)?;
+        let whole = Area {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        };
+        self.render_area(list, scale, whole)
+    }
+
+    /// Draws only a part of the page, the same as it is in the whole.
+    fn render_area(
+        &mut self,
+        list: &DisplayList,
+        scale: f64,
+        area: Area,
+    ) -> Result<Image, ImageTooLarge>;
+}
+
+/// A part of a page, in pixels from its left top corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub left: u32,
+    pub top: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Area {
+    /// Whether it can be drawn, with `scale` pixels per point.
+    pub fn can_be_drawn(&self, scale: f64) -> bool {
+        let pixels = f64::from(self.width) * f64::from(self.height);
+        scale > 0.0 && scale.is_finite() && (1.0..=MAX_PIXELS).contains(&pixels)
+    }
 }
 
 /// Opaque pixels, row by row from the top.
@@ -65,6 +99,23 @@ mod tests {
         assert_eq!(image_size(0.0, 0.1, 1.0), Ok((1, 1)));
         assert_eq!(image_size(65535.0, 1.0, 1.0), Ok((65535, 1)));
         assert_eq!(image_size(10_000.0, 10_000.0, 1.0), Ok((10_000, 10_000)));
+    }
+
+    #[test]
+    fn empty_and_huge_areas_cannot_be_drawn() {
+        let area = |width, height| Area {
+            left: 7,
+            top: 7,
+            width,
+            height,
+        };
+        assert!(area(1, 1).can_be_drawn(1.0));
+        assert!(area(10_000, 10_000).can_be_drawn(1e-3));
+        assert!(!area(10_001, 10_000).can_be_drawn(1.0));
+        assert!(!area(0, 5).can_be_drawn(1.0));
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(!area(1, 1).can_be_drawn(scale), "{scale}");
+        }
     }
 
     #[test]

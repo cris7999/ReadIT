@@ -16,7 +16,7 @@ use crate::display_list::{
     Color, DisplayList, FillRule, Item, LineCap, LineJoin, Shape, StrokeStyle,
 };
 use crate::geometry::{Matrix, Path, Point, Segment};
-use crate::rasterizer::{Image, ImageTooLarge, Rasterizer, image_size};
+use crate::rasterizer::{Area, Image, ImageTooLarge, Rasterizer};
 use crate::vello::pictures::{PixmapKey, Place, Source};
 
 /// Lines are never thinner than this, in pixels, so that they do not fade
@@ -44,8 +44,16 @@ pub struct VelloCpu {
 }
 
 impl Rasterizer for VelloCpu {
-    fn render(&mut self, list: &DisplayList, scale: f64) -> Result<Image, ImageTooLarge> {
-        let (width, height) = image_size(list.width, list.height, scale)?;
+    fn render_area(
+        &mut self,
+        list: &DisplayList,
+        scale: f64,
+        area: Area,
+    ) -> Result<Image, ImageTooLarge> {
+        if !area.can_be_drawn(scale) {
+            return Err(ImageTooLarge);
+        }
+        let Area { width, height, .. } = area;
         let context = self
             .context
             .get_or_insert_with(|| RenderContext::new(width, height));
@@ -55,7 +63,14 @@ impl Rasterizer for VelloCpu {
         });
         let mut painter = Painter {
             context,
-            page: Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]),
+            page: Matrix([
+                scale,
+                0.0,
+                0.0,
+                scale,
+                -f64::from(area.left),
+                -f64::from(area.top),
+            ]),
             dashes_left: MAX_DASHES,
             pixels_left: MAX_PICTURE_PIXELS,
             pixmaps: HashMap::new(),
@@ -980,5 +995,44 @@ mod tests {
         }
         let image = render(vec![show(dot, [1e6, 0.0, 0.0, 1e6, -1e5, -1e5], 1.0)], 1.0);
         assert_eq!(pixel(&image, 5, 5), RED);
+    }
+
+    #[test]
+    fn a_part_of_a_page_is_the_same_as_in_the_whole() {
+        let picture = Picture {
+            colors: Colors::Gray(Raster::new(2, 2, vec![0, 90, 180, 40]).expect("four pixels")),
+            alpha: None,
+        };
+        let list = page(vec![
+            Item::Picture {
+                picture: Arc::new(picture),
+                transform: Matrix([7.3, 0.0, 0.0, 6.1, 1.2, 2.7]),
+                alpha: 1.0,
+            },
+            fill(rect(3.1, 1.3, 9.7, 4.9), BLACK),
+            stroke(line((0.0, 9.0), (20.0, 1.0)), wide(0.7)),
+            stroke(line((0.0, 5.0), (20.0, 5.0)), wide(0.0)),
+        ]);
+        let mut rasterizer = VelloCpu::default();
+        let whole = rasterizer.render(&list, 9.7).expect("small image");
+        let area = Area {
+            left: 37,
+            top: 21,
+            width: 110,
+            height: 53,
+        };
+        let part = rasterizer.render_area(&list, 9.7, area);
+        let part = part.expect("small image");
+        assert_eq!((part.width, part.height), (110, 53));
+        for y in 0..53 {
+            for x in 0..110 {
+                assert_near(pixel(&part, x, y), pixel(&whole, x + 37, y + 21));
+            }
+        }
+        let empty = Area { width: 0, ..area };
+        assert_eq!(
+            rasterizer.render_area(&list, 1.0, empty),
+            Err(ImageTooLarge)
+        );
     }
 }
