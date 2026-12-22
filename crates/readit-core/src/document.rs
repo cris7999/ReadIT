@@ -1,5 +1,7 @@
 //! A PDF document: the entry point of the crate (ISO 32000-2 §7.5).
 
+use std::sync::OnceLock;
+
 use crate::error::{Error, ErrorKind, Result};
 use crate::filter;
 use crate::object::{Dictionary, IndirectValue, Object, ObjectId, Stream};
@@ -7,6 +9,7 @@ use crate::object_stream::{ObjectStream, ObjectStreams};
 use crate::page::Page;
 use crate::page_tree::collect_pages;
 use crate::parser::parse_indirect;
+use crate::rebuild::rebuild_xref;
 use crate::xref::{Xref, XrefEntry, load_xref};
 
 /// Longest chain of references `resolve` follows, so that `1 0 R` pointing
@@ -32,20 +35,57 @@ pub struct Document {
     bytes: Vec<u8>,
     version: Version,
     xref: Xref,
+    /// The table rebuilt from the objects in the file, once one is needed.
+    rebuilt: OnceLock<Xref>,
     object_streams: ObjectStreams,
 }
 
 impl Document {
-    /// Reads the header and the cross-reference table of `bytes`.
+    /// Reads the header and the cross-reference table of `bytes`. If the
+    /// table cannot be read, or does not lead to the pages, it is rebuilt
+    /// from the objects in the file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let version = read_header(&bytes)?;
-        let xref = load_xref(&bytes)?;
-        Ok(Self {
+        let (xref, error) = match load_xref(&bytes) {
+            Ok(xref) => (xref, None),
+            Err(error) => (Xref::default(), Some(error)),
+        };
+        let mut doc = Self {
             bytes,
             version,
             xref,
+            rebuilt: OnceLock::new(),
             object_streams: ObjectStreams::new(filter::MAX_DECODED),
-        })
+        };
+        if doc.has_page_tree() || doc.use_rebuilt_xref() {
+            return Ok(doc);
+        }
+        error.map_or(Ok(doc), Err)
+    }
+
+    /// Whether the catalog can be read and points to a dictionary of pages.
+    fn has_page_tree(&self) -> bool {
+        let pages = self
+            .catalog()
+            .and_then(|catalog| self.resolve(catalog.get("Pages").unwrap_or(&Object::Null)));
+        matches!(pages, Ok(Object::Dictionary(_)))
+    }
+
+    /// Replaces the cross-reference table with a rebuilt one, if that one
+    /// leads to the pages. Returns whether it does.
+    fn use_rebuilt_xref(&mut self) -> bool {
+        let rebuilt = self
+            .rebuilt
+            .take()
+            .unwrap_or_else(|| rebuild_xref(&self.bytes));
+        let original = std::mem::replace(&mut self.xref, rebuilt);
+        self.object_streams = ObjectStreams::new(filter::MAX_DECODED);
+        let works = self.has_page_tree();
+        if !works {
+            self.xref = original;
+            self.object_streams = ObjectStreams::new(filter::MAX_DECODED);
+        }
+        works
     }
 
     pub fn version(&self) -> Version {
@@ -73,9 +113,10 @@ impl Document {
     /// object is an error: it could need that same stream, without end.
     fn get_unpacked(&self, id: ObjectId) -> Result<Option<IndirectValue>> {
         match self.xref.get(id.number) {
-            Some(XrefEntry::InUse { offset, generation }) if generation == id.generation => {
-                self.parse_at(id, offset).map(Some)
-            }
+            Some(XrefEntry::InUse { offset, generation }) if generation == id.generation => self
+                .parse_at(id, offset)
+                .or_else(|error| self.parse_where_found(id).ok_or(error))
+                .map(Some),
             Some(XrefEntry::Compressed { .. }) => {
                 Err(Error::new(0, ErrorKind::InvalidObjectStream))
             }
@@ -89,6 +130,16 @@ impl Document {
             return Err(Error::new(offset, ErrorKind::ObjectIdMismatch));
         }
         Ok(value)
+    }
+
+    /// Object `id`, looked for in the whole file (once) because the
+    /// cross-reference table has a wrong offset for it.
+    fn parse_where_found(&self, id: ObjectId) -> Option<IndirectValue> {
+        let rebuilt = self.rebuilt.get_or_init(|| rebuild_xref(&self.bytes));
+        match rebuilt.get(id.number) {
+            Some(XrefEntry::InUse { offset, .. }) => self.parse_at(id, offset).ok(),
+            _ => None,
+        }
     }
 
     /// Object `number`, packed as object `index` of object stream `stream`.

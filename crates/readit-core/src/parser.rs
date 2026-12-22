@@ -8,6 +8,11 @@ use crate::object::{Dictionary, IndirectValue, Object, ObjectId, PdfString, Stre
 /// hostile file cannot overflow the stack.
 const MAX_DEPTH: usize = 256;
 
+/// Most white space between the data of a stream and `endstream`; one end of
+/// line is what the format asks for. Without a limit, many streams could
+/// each read the same long run of spaces.
+const MAX_BLANK_BEFORE_ENDSTREAM: usize = 32;
+
 /// Parses one direct object from the start of `input`.
 pub fn parse_object(input: &[u8]) -> Result<Object> {
     Parser::new(input, 0).object()
@@ -17,12 +22,7 @@ pub fn parse_object(input: &[u8]) -> Result<Object> {
 pub fn parse_indirect(bytes: &[u8], offset: usize) -> Result<(ObjectId, IndirectValue)> {
     let mut parser = Parser::new(bytes, offset);
     let id = parser.object_header()?;
-    let value = match parser.object()? {
-        Object::Dictionary(dict) if parser.at_keyword(b"stream") => {
-            IndirectValue::Stream(parser.stream_body(dict)?)
-        }
-        other => IndirectValue::Object(other),
-    };
+    let value = parser.indirect_value()?;
     Ok((id, value))
 }
 
@@ -39,7 +39,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn object_header(&mut self) -> Result<ObjectId> {
+    pub(crate) fn pos(&self) -> usize {
+        self.lexer.pos()
+    }
+
+    /// The `N G obj` that starts an indirect object.
+    pub(crate) fn object_header(&mut self) -> Result<ObjectId> {
         let (start, number) = self.expect_integer()?;
         let (_, generation) = self.expect_integer()?;
         self.expect_keyword(b"obj")?;
@@ -48,6 +53,16 @@ impl<'a> Parser<'a> {
         let generation =
             u16::try_from(generation).map_err(|_| Error::new(start, ErrorKind::UnexpectedToken))?;
         Ok(ObjectId::new(number, generation))
+    }
+
+    /// What follows `N G obj`: a stream or any other object.
+    pub(crate) fn indirect_value(&mut self) -> Result<IndirectValue> {
+        match self.object()? {
+            Object::Dictionary(dict) if self.at_keyword(b"stream") => {
+                self.stream_body(dict).map(IndirectValue::Stream)
+            }
+            other => Ok(IndirectValue::Object(other)),
+        }
     }
 
     fn expect_integer(&mut self) -> Result<(usize, i64)> {
@@ -67,7 +82,9 @@ impl<'a> Parser<'a> {
     /// Consumes the keyword `word` if it comes next; otherwise consumes nothing.
     fn at_keyword(&mut self, word: &[u8]) -> bool {
         let saved = self.lexer.pos();
-        let found = matches!(self.lexer.next_token(), Ok(Some(Token::Keyword(w))) if w == word);
+        // Only a word is read: a long string here would be read again later.
+        let found = self.lexer.at_regular()
+            && matches!(self.lexer.next_token(), Ok(Some(Token::Keyword(w))) if w == word);
         if !found {
             self.lexer.set_pos(saved);
         }
@@ -80,6 +97,7 @@ impl<'a> Parser<'a> {
             .or_else(|| scanned_end(self.bytes, start))
             .ok_or_else(|| Error::new(start, ErrorKind::UnterminatedStream))?;
         let data = self.bytes[start..end].to_vec();
+        self.lexer.set_pos(end);
         Ok(Stream { dict, data })
     }
 
@@ -146,12 +164,15 @@ impl<'a> Parser<'a> {
     }
 
     fn try_reference(&mut self, number: i64) -> Option<Object> {
+        if !self.lexer.at_regular() {
+            return None;
+        }
         let Ok(Some(Token::Integer(generation))) = self.lexer.next_token() else {
             return None;
         };
-        let Ok(Some(Token::Keyword(b"R"))) = self.lexer.next_token() else {
+        if !self.at_keyword(b"R") {
             return None;
-        };
+        }
         let id = ObjectId::new(u32::try_from(number).ok()?, u16::try_from(generation).ok()?);
         Some(Object::Reference(id))
     }
@@ -190,7 +211,11 @@ fn declared_end(bytes: &[u8], dict: &Dictionary, start: usize) -> Option<usize> 
     };
     let end = start.checked_add(usize::try_from(*length).ok()?)?;
     let rest = bytes.get(end..)?;
-    let blank = rest.iter().take_while(|&&b| is_whitespace(b)).count();
+    let blank = rest
+        .iter()
+        .take(MAX_BLANK_BEFORE_ENDSTREAM)
+        .take_while(|&&b| is_whitespace(b))
+        .count();
     rest[blank..].starts_with(b"endstream").then_some(end)
 }
 

@@ -56,6 +56,11 @@ impl ObjectStream {
         Parser::new(&self.data, start).object()
     }
 
+    /// The number of each object, in order.
+    pub(crate) fn numbers(&self) -> impl Iterator<Item = u32> {
+        self.header.iter().map(|(number, _)| *number)
+    }
+
     /// The memory the stream takes, in bytes.
     fn size(&self) -> usize {
         self.data.len() + size_of_val(self.header.as_slice())

@@ -74,6 +74,17 @@ impl Predictor {
 /// The data of `stream`, with the filters of its `/Filter` and
 /// `/DecodeParms` entries applied.
 pub(crate) fn decode_stream(stream: &Stream, resolve: &Resolve) -> Result<Vec<u8>> {
+    let mut budget = MAX_DECODED;
+    decode_within(stream, resolve, &mut budget)
+}
+
+/// Like [`decode_stream`], but its filters may only produce `budget` bytes,
+/// all together. What they produce is taken from it, also when they fail.
+pub(crate) fn decode_within(
+    stream: &Stream,
+    resolve: &Resolve,
+    budget: &mut usize,
+) -> Result<Vec<u8>> {
     let names = one_or_many(stream.dict.get("Filter"), resolve)?;
     let parms = one_or_many(stream.dict.get("DecodeParms"), resolve)?;
     let filters = names
@@ -81,7 +92,7 @@ pub(crate) fn decode_stream(stream: &Stream, resolve: &Resolve) -> Result<Vec<u8
         .enumerate()
         .map(|(i, name)| filter(name, parms.get(i), resolve))
         .collect::<Result<Vec<_>>>()?;
-    decode(&stream.data, &filters, MAX_DECODED)
+    decode(&stream.data, &filters, budget)
 }
 
 /// `/Filter` and `/DecodeParms` hold one value or an array of them.
@@ -137,13 +148,17 @@ fn integer_entry(dict: &Dictionary, key: &str, default: i64, resolve: &Resolve) 
     }
 }
 
-/// Applies `filters` in order to `data`, never producing more than
-/// `max_output` bytes from any one of them.
-pub(crate) fn decode(data: &[u8], filters: &[Filter], max_output: usize) -> Result<Vec<u8>> {
+/// Applies `filters` in order to `data`; see [`decode_within`].
+fn decode(data: &[u8], filters: &[Filter], budget: &mut usize) -> Result<Vec<u8>> {
     let mut decoded = data.to_vec();
     for filter in filters {
         decoded = match filter {
-            Filter::Flate(predictor) => unpredict(inflate(&decoded, max_output)?, *predictor)?,
+            Filter::Flate(predictor) => {
+                let (data, outcome) = inflate(&decoded, *budget);
+                *budget -= data.len();
+                outcome?;
+                unpredict(data, *predictor)?
+            }
         };
     }
     Ok(decoded)
@@ -244,14 +259,15 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
-/// Data cut short, or whose checksum is wrong, gives what could be decoded,
+/// What `data` inflates to, up to `max_output` bytes, and whether that is
+/// good. Data cut short, or whose checksum is wrong, gives what could be decoded,
 /// as other readers do; data that decodes to nothing or is corrupt fails.
-fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+fn inflate(data: &[u8], max_output: usize) -> (Vec<u8>, Result<()>) {
     let flags = TINFL_FLAG_PARSE_ZLIB_HEADER + TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
     let mut out = vec![0; data.len().saturating_mul(2).min(max_output)];
     let (mut read, mut written) = (0, 0);
-    loop {
+    let outcome = loop {
         let (status, consumed, produced) =
             decompress(&mut state, &data[read..], &mut out, written, flags);
         read += consumed;
@@ -260,14 +276,14 @@ fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
             TINFLStatus::HasMoreOutput if out.len() < max_output => {
                 out.resize(out.len().saturating_mul(2).min(max_output), 0);
             }
-            TINFLStatus::HasMoreOutput => return Err(Error::new(0, ErrorKind::DecodedTooLarge)),
-            TINFLStatus::Done | TINFLStatus::Adler32Mismatch => break,
-            TINFLStatus::FailedCannotMakeProgress if written > 0 => break,
-            _ => return Err(Error::new(0, ErrorKind::InvalidFlate)),
+            TINFLStatus::HasMoreOutput => break Err(Error::new(0, ErrorKind::DecodedTooLarge)),
+            TINFLStatus::Done | TINFLStatus::Adler32Mismatch => break Ok(()),
+            TINFLStatus::FailedCannotMakeProgress if written > 0 => break Ok(()),
+            _ => break Err(Error::new(0, ErrorKind::InvalidFlate)),
         }
-    }
+    };
     out.truncate(written);
-    Ok(out)
+    (out, outcome)
 }
 
 #[cfg(test)]
@@ -304,6 +320,23 @@ mod tests {
             decode(&twice, &[FLATE, FLATE], MAX_DECODED),
             Ok(data.to_vec())
         );
+    }
+
+    fn decode(data: &[u8], filters: &[Filter], mut max_output: usize) -> Result<Vec<u8>> {
+        super::decode(data, filters, &mut max_output)
+    }
+
+    #[test]
+    fn the_budget_covers_every_filter_and_also_failures() {
+        let data = [7; 1000];
+        let twice = zlib(&zlib(&data));
+        let mut budget = 5000;
+        let decoded = super::decode(&twice, &[FLATE, FLATE], &mut budget);
+        assert_eq!(decoded, Ok(data.to_vec()));
+        assert_eq!(budget, 5000 - zlib(&data).len() - 1000);
+        let mut small = 600;
+        let error = super::decode(&zlib(&data), &[FLATE], &mut small).expect_err("too large");
+        assert_eq!((error.kind, small), (ErrorKind::DecodedTooLarge, 0));
     }
 
     #[test]

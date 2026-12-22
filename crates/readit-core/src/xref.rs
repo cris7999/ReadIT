@@ -24,13 +24,17 @@ pub(crate) enum XrefEntry {
 }
 
 /// Every xref section of the file merged, newest first, plus the newest trailer.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Xref {
     entries: HashMap<u32, XrefEntry>,
     trailer: Dictionary,
 }
 
 impl Xref {
+    pub(crate) fn new(entries: HashMap<u32, XrefEntry>, trailer: Dictionary) -> Self {
+        Self { entries, trailer }
+    }
+
     pub(crate) fn get(&self, number: u32) -> Option<XrefEntry> {
         self.entries.get(&number).copied()
     }
@@ -68,7 +72,7 @@ pub(crate) fn load_xref(bytes: &[u8]) -> Result<Xref> {
 const DOCUMENT_ENTRIES: [&str; 4] = ["Root", "Info", "Encrypt", "ID"];
 
 /// Gives `newest` the document entries it lacks, from the `older` trailer.
-fn complete_trailer(newest: &mut Dictionary, older: &Dictionary) {
+pub(crate) fn complete_trailer(newest: &mut Dictionary, older: &Dictionary) {
     for key in DOCUMENT_ENTRIES {
         if let (None, Some(value)) = (newest.get(key), older.get(key)) {
             newest.insert(Name::from(key), value.clone());

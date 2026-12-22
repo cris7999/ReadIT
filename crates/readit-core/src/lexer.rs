@@ -122,6 +122,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Whether the next token is a number or a keyword, not a string, a name
+    /// or a delimiter. Skips the white space before it.
+    pub(crate) fn at_regular(&mut self) -> bool {
+        self.skip_whitespace_and_comments();
+        self.peek().is_some_and(is_regular)
+    }
+
     /// The next token, or `None` at the end of the input.
     pub(crate) fn next_token(&mut self) -> Result<Option<Token<'a>>> {
         self.skip_whitespace_and_comments();
