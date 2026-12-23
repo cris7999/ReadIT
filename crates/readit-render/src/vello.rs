@@ -121,6 +121,7 @@ impl Band {
         let mut rest = steps.iter();
         while let Some(step) = rest.next() {
             if step.touches(&area) {
+                self.context.set_blend_mode(mix(step.blend).into());
                 self.take(&step.action, Affine::translate((0.0, -top)));
             } else if let Action::Clip { steps, .. } = step.action {
                 // Nothing of what it clips is seen.
@@ -191,10 +192,9 @@ impl Band {
                 alpha,
                 blend: Blend::Normal,
             } => context.push_opacity_layer(*alpha),
-            Action::Group {
-                alpha,
-                blend: Blend::Multiply,
-            } => context.push_layer(None, Some(Mix::Multiply.into()), Some(*alpha), None, None),
+            Action::Group { alpha, blend } => {
+                context.push_layer(None, Some(mix(*blend).into()), Some(*alpha), None, None);
+            }
             Action::EndGroup => context.pop_layer(),
         }
     }
@@ -204,6 +204,7 @@ impl Band {
 struct Step {
     /// Nothing is drawn out of it. `None` for what has no place.
     bounds: Option<Rect>,
+    blend: Blend,
     action: Action,
 }
 
@@ -301,7 +302,9 @@ impl Plan {
 
     fn steps(&self, list: &DisplayList) -> Vec<Step> {
         let items = list.items.par_iter().enumerate().with_min_len(MIN_ITEMS);
-        let mut steps: Vec<Step> = items.filter_map(|(i, item)| self.step(i, item)).collect();
+        let mut steps: Vec<Step> = items
+            .filter_map(|(i, item)| self.step(i, item, lone_blend(&list.items, i)?))
+            .collect();
         let mut open = Vec::new();
         for i in 0..steps.len() {
             match steps[i].action {
@@ -320,7 +323,7 @@ impl Plan {
     }
 
     /// `None` if nothing of the item can be seen.
-    fn step(&self, index: usize, item: &Item) -> Option<Step> {
+    fn step(&self, index: usize, item: &Item, blend: Blend) -> Option<Step> {
         let (bounds, action) = match item {
             Item::Fill { shape, rule, color } => self.fill(shape, *rule, *color, thicken),
             Item::Glyph { shape, color } => {
@@ -353,7 +356,11 @@ impl Plan {
             ),
             Item::EndGroup => (None, Action::EndGroup),
         };
-        Some(Step { bounds, action })
+        Some(Step {
+            bounds,
+            blend,
+            action,
+        })
     }
 
     fn fill(
@@ -429,6 +436,52 @@ impl Plan {
             color,
         };
         Some((bounds, action))
+    }
+}
+
+/// How the item `index` mixes with what is below. An item alone in a group
+/// takes the blend of the group, which then has nothing to do and is `None`.
+fn lone_blend(items: &[Item], index: usize) -> Option<Blend> {
+    let group_from = |start: usize| match items.get(start..start + 3)? {
+        [Item::Group { alpha: 1.0, blend }, item, Item::EndGroup] => {
+            let is_paint = matches!(
+                item,
+                Item::Fill { .. }
+                    | Item::Glyph { .. }
+                    | Item::Stroke { .. }
+                    | Item::Picture { .. }
+                    | Item::Stencil { .. }
+            );
+            is_paint.then_some(*blend)
+        }
+        _ => None,
+    };
+    let around = |before: usize| group_from(index.checked_sub(before)?);
+    match items[index] {
+        Item::Group { .. } if around(0).is_some() => None,
+        Item::EndGroup if around(2).is_some() => None,
+        _ => Some(around(1).unwrap_or(Blend::Normal)),
+    }
+}
+
+fn mix(blend: Blend) -> Mix {
+    match blend {
+        Blend::Normal => Mix::Normal,
+        Blend::Multiply => Mix::Multiply,
+        Blend::Screen => Mix::Screen,
+        Blend::Overlay => Mix::Overlay,
+        Blend::Darken => Mix::Darken,
+        Blend::Lighten => Mix::Lighten,
+        Blend::ColorDodge => Mix::ColorDodge,
+        Blend::ColorBurn => Mix::ColorBurn,
+        Blend::HardLight => Mix::HardLight,
+        Blend::SoftLight => Mix::SoftLight,
+        Blend::Difference => Mix::Difference,
+        Blend::Exclusion => Mix::Exclusion,
+        Blend::Hue => Mix::Hue,
+        Blend::Saturation => Mix::Saturation,
+        Blend::Color => Mix::Color,
+        Blend::Luminosity => Mix::Luminosity,
     }
 }
 
@@ -872,6 +925,62 @@ mod tests {
         assert_eq!(pixel(&image, 2, 2), BLACK_PIXEL);
         assert_near(pixel(&image, 7, 2), [255, 255, 0]);
         assert_eq!(pixel(&image, 15, 2), WHITE_PIXEL);
+    }
+
+    #[test]
+    fn each_way_to_mix_has_its_color() {
+        let color = |[red, green, blue]: [f32; 3]| Color {
+            red,
+            green,
+            blue,
+            alpha: 1.0,
+        };
+        let mixed = |blend, below, above, pieces: usize| {
+            let mut items = vec![fill(rect(0.0, 0.0, 20.0, 20.0), color(below))];
+            items.push(Item::Group { alpha: 1.0, blend });
+            items.extend(vec![fill(rect(0.0, 0.0, 9.5, 20.0), color(above)); pieces]);
+            items.push(Item::EndGroup);
+            let image = render(items, 1.0);
+            [
+                pixel(&image, 3, 3),
+                pixel(&image, 9, 3),
+                pixel(&image, 12, 3),
+            ]
+        };
+        let grays = [
+            (Blend::Normal, 0.6),
+            (Blend::Multiply, 0.12),
+            (Blend::Screen, 0.68),
+            (Blend::Overlay, 0.24),
+            (Blend::Darken, 0.2),
+            (Blend::Lighten, 0.6),
+            (Blend::ColorDodge, 0.5),
+            (Blend::ColorBurn, 0.0),
+            (Blend::HardLight, 0.36),
+            (Blend::SoftLight, 0.25),
+            (Blend::Difference, 0.4),
+            (Blend::Exclusion, 0.56),
+        ];
+        let (blue, red) = ([0.4, 0.4, 0.8], [0.6, 0.3, 0.3]);
+        let hues = [
+            (Blend::Hue, [0.724, 0.324, 0.324]),
+            (Blend::Saturation, [0.411, 0.411, 0.711]),
+            (Blend::Color, [0.654, 0.354, 0.354]),
+            (Blend::Luminosity, [0.346, 0.346, 0.746]),
+        ];
+        let grays = grays.map(|(blend, gray)| (blend, [0.2; 3], [0.6; 3], [gray; 3]));
+        let hues = hues.map(|(blend, expected)| (blend, blue, red, expected));
+        for (blend, below, above, expected) in grays.into_iter().chain(hues) {
+            let alone = mixed(blend, below, above, 1);
+            let expected = expected.map(|part| (part * 255.0_f32).round() as u8);
+            assert_near(alone[0], expected);
+            assert_near(alone[2], below.map(|part| (part * 255.0_f32).round() as u8));
+            // Something alone needs no layer, and looks the same as in one.
+            if blend != Blend::Normal {
+                let layered = mixed(blend, below, above, 2);
+                assert_near(alone[0], layered[0]);
+            }
+        }
     }
 
     #[test]

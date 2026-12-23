@@ -377,7 +377,7 @@ impl Interpreter<'_> {
             && let Some(color) = self.visible_color(Side::Fill)
         {
             let path = path.clone();
-            self.push(Item::Glyph {
+            self.push_paint(Item::Glyph {
                 shape: Shape { path, transform },
                 color,
             });

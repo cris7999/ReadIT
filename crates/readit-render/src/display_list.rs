@@ -67,12 +67,26 @@ pub enum Item {
     EndGroup,
 }
 
-/// How a group mixes with what is below.
+/// How a group mixes with what is below (ISO 32000-2 §11.3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blend {
     Normal,
     /// Darkens it, as ink does on paper.
     Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 /// A path in its own coordinates and how they map to the page. They are kept
@@ -150,7 +164,6 @@ pub enum Skipped {
     Patterns,
     /// Color spaces shown with approximate colors.
     Colors,
-    BlendModes,
     SoftMasks,
     /// The page draws more than the limit; the rest is missing.
     Rest,
@@ -165,7 +178,6 @@ impl fmt::Display for Skipped {
             Skipped::Shadings => "shadings",
             Skipped::Patterns => "patterns",
             Skipped::Colors => "exact colors",
-            Skipped::BlendModes => "blend modes",
             Skipped::SoftMasks => "soft masks",
             Skipped::Rest => "the rest of a page that is too complex",
         })
@@ -180,7 +192,7 @@ mod tests {
     fn each_kind_of_missing_drawing_has_its_name() {
         use Skipped::*;
         let all = [
-            Text, Fonts, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
+            Text, Fonts, Images, Shadings, Patterns, Colors, SoftMasks, Rest,
         ];
         let names: BTreeSet<String> = all.iter().map(ToString::to_string).collect();
         assert_eq!(names.len(), all.len());

@@ -2,14 +2,36 @@
 
 use std::sync::Arc;
 
+use readit_core::object::Object;
+
 use crate::color::ColorSpace;
-use crate::display_list::{Color, LineCap, LineJoin, StrokeStyle};
+use crate::display_list::{Blend, Color, LineCap, LineJoin, StrokeStyle};
 use crate::geometry::Matrix;
 use crate::text::TextStyle;
 
 /// By their number in a file.
 const LINE_CAPS: [LineCap; 3] = [LineCap::Butt, LineCap::Round, LineCap::Square];
 const LINE_JOINS: [LineJoin; 3] = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel];
+
+const BLENDS: [(&[u8], Blend); 17] = [
+    (b"Normal", Blend::Normal),
+    (b"Compatible", Blend::Normal),
+    (b"Multiply", Blend::Multiply),
+    (b"Screen", Blend::Screen),
+    (b"Overlay", Blend::Overlay),
+    (b"Darken", Blend::Darken),
+    (b"Lighten", Blend::Lighten),
+    (b"ColorDodge", Blend::ColorDodge),
+    (b"ColorBurn", Blend::ColorBurn),
+    (b"HardLight", Blend::HardLight),
+    (b"SoftLight", Blend::SoftLight),
+    (b"Difference", Blend::Difference),
+    (b"Exclusion", Blend::Exclusion),
+    (b"Hue", Blend::Hue),
+    (b"Saturation", Blend::Saturation),
+    (b"Color", Blend::Color),
+    (b"Luminosity", Blend::Luminosity),
+];
 
 #[derive(Clone)]
 pub(crate) struct State {
@@ -19,6 +41,8 @@ pub(crate) struct State {
     pub(crate) stroke: Ink,
     pub(crate) style: Arc<StrokeStyle>,
     pub(crate) text: TextStyle,
+    /// How what is painted mixes with what is below.
+    pub(crate) blend: Blend,
     /// How many clips are open.
     pub(crate) clips: usize,
 }
@@ -31,6 +55,7 @@ impl State {
             stroke: Ink::default(),
             style: Arc::default(),
             text: TextStyle::default(),
+            blend: Blend::Normal,
             clips: 0,
         }
     }
@@ -60,6 +85,22 @@ impl State {
 
     pub(crate) fn set_line_join(&mut self, number: f64) {
         choose(&mut self.style_mut().join, number, LINE_JOINS);
+    }
+
+    /// Takes the value of `/BM`: a name, or an array where the first known
+    /// one counts. Unknown names are `Normal`, and nothing changes nothing.
+    pub(crate) fn set_blend(&mut self, mode: &Object) {
+        let modes = match mode {
+            Object::Name(_) => std::slice::from_ref(mode),
+            Object::Array(modes) => modes,
+            _ => return,
+        };
+        let known = |mode: &Object| match mode {
+            Object::Name(name) => BLENDS.iter().find(|(known, _)| *known == name.as_bytes()),
+            _ => None,
+        };
+        let blend = modes.iter().find_map(known);
+        self.blend = blend.map_or(Blend::Normal, |(_, blend)| *blend);
     }
 
     /// Lengths that make no dashes give a solid line.

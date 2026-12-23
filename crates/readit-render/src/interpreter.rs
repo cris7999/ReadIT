@@ -20,7 +20,7 @@ use crate::geometry::{Matrix, Path, Point};
 use crate::image::{Image, read_ahead};
 use crate::layers::Layers;
 use crate::page_text::{Area, PageText, TextReader};
-use crate::resources::{FontEntry, Form, Resources, XObject};
+use crate::resources::{FontEntry, Form, Group, Resources, XObject};
 use crate::state::{Side, State};
 use crate::text::TextObject;
 
@@ -178,6 +178,8 @@ pub(crate) struct Interpreter<'a> {
     open_forms: Vec<ObjectId>,
     work_left: usize,
     parts_left: usize,
+    /// How many items have been mixed with what is below.
+    mixed: usize,
     /// Set when a limit is reached: nothing else is drawn.
     pub(crate) stopped: bool,
 }
@@ -205,6 +207,7 @@ impl<'a> Interpreter<'a> {
             open_forms: Vec::new(),
             work_left: MAX_WORK,
             parts_left: max_parts,
+            mixed: 0,
             stopped: false,
         }
     }
@@ -277,6 +280,18 @@ impl<'a> Interpreter<'a> {
         if self.reader.is_none() {
             self.items.push(item);
         }
+    }
+
+    /// Adds an item that leaves color on the page.
+    pub(crate) fn push_paint(&mut self, item: Item) {
+        let blend = self.state.blend;
+        if blend == Blend::Normal {
+            return self.push(item);
+        }
+        self.mixed += 1;
+        self.push(Item::Group { alpha: 1.0, blend });
+        self.push(item);
+        self.push(Item::EndGroup);
     }
 
     // Paths.
@@ -354,7 +369,7 @@ impl<'a> Interpreter<'a> {
 
     fn fill(&mut self, shape: Shape, rule: FillRule) {
         if let Some(color) = self.visible_color(Side::Fill) {
-            self.push(Item::Fill { shape, rule, color });
+            self.push_paint(Item::Fill { shape, rule, color });
         }
     }
 
@@ -362,7 +377,7 @@ impl<'a> Interpreter<'a> {
         if let Some(color) = self.visible_color(Side::Stroke) {
             let style = self.state.style.clone();
             self.spend(0, style.dashes.len());
-            self.push(Item::Stroke {
+            self.push_paint(Item::Stroke {
                 shape,
                 style,
                 color,
@@ -526,9 +541,7 @@ impl<'a> Interpreter<'a> {
             let size = number(size).unwrap_or(0.0);
             self.set_font(Some(&FontEntry::new(font)), size);
         }
-        if !is_normal_blend(&entry(doc, dict, "BM")) {
-            self.skipped.insert(Skipped::BlendModes);
-        }
+        self.state.set_blend(&entry(doc, dict, "BM"));
         if let Object::Dictionary(_) = entry(doc, dict, "SMask") {
             self.skipped.insert(Skipped::SoftMasks);
         }
@@ -702,7 +715,7 @@ impl<'a> Interpreter<'a> {
         match image {
             Image::Stencil(stencil) => {
                 if let Some(color) = self.visible_color(Side::Fill) {
-                    self.push(Item::Stencil {
+                    self.push_paint(Item::Stencil {
                         stencil,
                         transform,
                         color,
@@ -716,7 +729,7 @@ impl<'a> Interpreter<'a> {
                 if is_approximate {
                     self.skipped.insert(Skipped::Colors);
                 }
-                self.push(Item::Picture {
+                self.push_paint(Item::Picture {
                     picture,
                     transform,
                     alpha: self.state.fill.alpha,
@@ -776,25 +789,30 @@ impl<'a> Interpreter<'a> {
     }
 
     fn draw_form(&mut self, form: &Form, outer: &Resources) {
-        let alpha = self.state.fill.alpha;
-        let group = form.is_group && alpha < 1.0;
-        if group {
-            self.push(Item::Group {
-                alpha,
-                blend: Blend::Normal,
-            });
+        let (alpha, blend) = (self.state.fill.alpha, self.state.blend);
+        let is_plain = alpha == 1.0 && blend == Blend::Normal;
+        let (start, mixed) = (self.items.len(), self.mixed);
+        if form.group.is_some() && !is_plain {
+            self.push(Item::Group { alpha, blend });
         }
         self.save();
-        if form.is_group {
+        if form.group.is_some() {
             self.state.fill.alpha = 1.0;
             self.state.stroke.alpha = 1.0;
+            self.state.blend = Blend::Normal;
         }
         self.concatenate(form.matrix);
         self.clip_to_box(form);
         self.run(&form.content, form.resources.as_ref().unwrap_or(outer));
         self.restore();
-        if group {
-            self.push(Item::EndGroup);
+        match form.group {
+            Some(_) if !is_plain => self.push(Item::EndGroup),
+            // Drawing it apart costs, and only shows if something is mixed.
+            Some(Group { is_isolated: true }) if self.mixed > mixed && self.reader.is_none() => {
+                self.items.insert(start, Item::Group { alpha, blend });
+                self.push(Item::EndGroup);
+            }
+            _ => {}
         }
     }
 
@@ -841,16 +859,6 @@ pub(crate) fn last_numbers<const N: usize>(operands: &[Object]) -> Option<[f64; 
         *value = number(operand)?;
     }
     Some(values)
-}
-
-/// Whether `/BM` paints over what is below, as when it is missing. In an
-/// array, the first mode counts.
-fn is_normal_blend(mode: &Object) -> bool {
-    match mode {
-        Object::Name(name) => matches!(name.as_bytes(), b"Normal" | b"Compatible"),
-        Object::Array(modes) => modes.first().is_none_or(is_normal_blend),
-        _ => true,
-    }
 }
 
 #[cfg(test)]
@@ -952,7 +960,7 @@ pub(crate) mod tests {
             Item::Unclip => "unclip".into(),
             Item::Group { alpha, blend } => match blend {
                 Blend::Normal => format!("group {alpha}"),
-                Blend::Multiply => format!("group {alpha} multiply"),
+                blend => format!("group {alpha} {blend:?}").to_lowercase(),
             },
             Item::EndGroup => "end".into(),
         }
@@ -996,6 +1004,8 @@ pub(crate) mod tests {
     }
 
     const BLACK: &str = "0,0,0,1";
+    const BLACK_INK: &str = "0.13725491,0.12156863,0.1254902,1";
+    const MAGENTA_INK: &str = "0.92941177,0.007843138,0.54901963,1";
 
     #[test]
     fn paths_are_placed_from_the_top_left_corner() {
@@ -1142,13 +1152,13 @@ pub(crate) mod tests {
             ("0.5 G", [BLACK, "0.5,0.5,0.5,1"]),
             ("1 0 0.5 rg", ["1,0,0.5,1", BLACK]),
             ("1 0 0.5 RG", [BLACK, "1,0,0.5,1"]),
-            ("0 1 0 0 k", ["1,0,1,1", BLACK]),
-            ("0 1 0 0 K", [BLACK, "1,0,1,1"]),
+            ("0 1 0 0 k", [MAGENTA_INK, BLACK]),
+            ("0 1 0 0 K", [BLACK, MAGENTA_INK]),
             ("/DeviceRGB cs 1 0 1 sc", ["1,0,1,1", BLACK]),
             ("/DeviceRGB CS 1 0 1 SC", [BLACK, "1,0,1,1"]),
             ("/Named cs 0 1 1 scn", ["0,1,1,1", BLACK]),
             ("/Named CS 0 1 1 SCN", [BLACK, "0,1,1,1"]),
-            ("1 g /DeviceCMYK cs", [BLACK, BLACK]),
+            ("1 g /DeviceCMYK cs", [BLACK_INK, BLACK]),
             ("q 1 g Q", [BLACK, BLACK]),
             ("1 0 rg /Text g", [BLACK, BLACK]),
             ("1 g cs", ["1,1,1,1", BLACK]),
@@ -1249,7 +1259,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_cannot_be_drawn_yet_is_reported() {
-        let resources = "/ExtGState << /B << /BM /Multiply >> /A << /BM [/Screen /Normal] >> /M << /SMask << >> >> >> \
+        let resources = "/ExtGState << /M << /SMask << >> >> >> \
                      /XObject << /I 5 0 R >>";
         let image = stream("/Subtype /Image", "");
         let page = format!("/Resources << {resources} >>");
@@ -1260,8 +1270,6 @@ pub(crate) mod tests {
             ("1 1 (a) \"", Skipped::Text),
             ("BI /W 1 ID a EI", Skipped::Images),
             ("/Sh sh", Skipped::Shadings),
-            ("/B gs", Skipped::BlendModes),
-            ("/A gs", Skipped::BlendModes),
             ("/M gs", Skipped::SoftMasks),
         ];
         for (content, expected) in cases {
@@ -1316,6 +1324,58 @@ pub(crate) mod tests {
         let page = "/Resources << /XObject << /F 5 0 R >> /ColorSpace << /C /DeviceRGB >> >>";
         let list = draw_page(page, "/F Do", &[&form]);
         assert_eq!(sketch(&list), ["fill 1,0,0,1 M1,199 L2,198"]);
+    }
+
+    #[test]
+    fn what_is_painted_mixes_with_what_is_below() {
+        let page = "/Resources << /ExtGState << /M << /BM /Multiply >> /A << /BM [/New /Screen] >> \
+                    /W << /LW 2 >> /N << /BM /Normal >> /U << /BM /New >> >> >>";
+        let line = "stroke 0,0,0,1 M0,200 L1,199";
+        let cases = [
+            ("/M gs", Some("group 1 multiply")),
+            ("/M gs /W gs", Some("group 1 multiply")),
+            ("/A gs", Some("group 1 screen")),
+            ("/M gs /N gs", None),
+            ("/M gs /U gs", None),
+            ("q /M gs Q", None),
+        ];
+        for (content, group) in cases {
+            let list = draw_page(page, &format!("{content} 0 0 m 1 1 l S"), &[]);
+            let expected = match group {
+                Some(group) => vec![group, line, "end"],
+                None => vec![line],
+            };
+            assert_eq!(sketch(&list), expected, "{content}");
+            assert!(list.skipped.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_transparency_group_mixes_as_a_whole() {
+        let page = "/Resources << /ExtGState << /M << /BM /Multiply >> >> \
+                    /XObject << /F 5 0 R >> >>";
+        let kinds = [
+            "",
+            "/Group << /S /Transparency >>",
+            "/Group << /S /Transparency /I true >>",
+        ];
+        let draw = |kind: &str, content: &str, inner: &str| {
+            let form = stream(&format!("/Subtype /Form {kind}"), inner);
+            sketch(&draw_page(page, content, &[&form]))
+        };
+        let line = "stroke 0,0,0,1 M0,200 L1,199";
+        let mixed = ["group 1 multiply", line, "end"];
+        for kind in kinds {
+            assert_eq!(draw(kind, "/M gs /F Do", "0 0 m 1 1 l S"), mixed, "{kind}");
+            assert_eq!(draw(kind, "/F Do", "0 0 m 1 1 l S"), [line], "{kind}");
+            // What an isolated group has below is nothing.
+            let apart = draw(kind, "/F Do", "/M gs 0 0 m 1 1 l S");
+            if kind.contains("/I") {
+                assert_eq!(apart, [&["group 1"], &mixed[..], &["end"]].concat());
+            } else {
+                assert_eq!(apart, mixed, "{kind}");
+            }
+        }
     }
 
     #[test]

@@ -109,7 +109,15 @@ pub(crate) struct Form {
     pub(crate) bbox: Option<Rect>,
     /// `None` if it uses those of the content that draws it.
     pub(crate) resources: Option<Resources>,
-    pub(crate) is_group: bool,
+    pub(crate) group: Option<Group>,
+}
+
+/// A form whose content is drawn apart and then put on the page as a whole
+/// (ISO 32000-2 §11.6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Group {
+    /// Its content does not mix with what is below the group.
+    pub(crate) is_isolated: bool,
 }
 
 impl XObject {
@@ -182,12 +190,14 @@ impl Form {
             Object::Dictionary(resources) => Some(Resources::read(doc, layers, &resources)),
             _ => None,
         };
+        let group = sub_dictionary(doc, &stream.dict, "Group");
+        let is_isolated = matches!(entry(doc, &group, "I"), Object::Boolean(true));
         Some(Self {
             content,
             matrix: matrix.map_or(Matrix::IDENTITY, Matrix),
             bbox,
             resources,
-            is_group: !sub_dictionary(doc, &stream.dict, "Group").is_empty(),
+            group: (!group.is_empty()).then_some(Group { is_isolated }),
         })
     }
 }

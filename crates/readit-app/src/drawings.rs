@@ -205,7 +205,6 @@ pub fn name(skipped: Skipped) -> &'static str {
         Skipped::Shadings => "degradados",
         Skipped::Patterns => "patrones",
         Skipped::Colors => "colores exactos",
-        Skipped::BlendModes => "modos de fusión",
         Skipped::SoftMasks => "máscaras",
         Skipped::Rest => "el resto de una página demasiado compleja",
     }
@@ -274,7 +273,7 @@ mod tests {
     fn each_kind_of_missing_drawing_has_its_name() {
         use Skipped::*;
         let all = [
-            Text, Fonts, Images, Shadings, Patterns, Colors, BlendModes, SoftMasks, Rest,
+            Text, Fonts, Images, Shadings, Patterns, Colors, SoftMasks, Rest,
         ];
         let names: BTreeSet<&str> = all.into_iter().map(name).collect();
         assert_eq!(names.len(), all.len());
