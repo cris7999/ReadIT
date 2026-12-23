@@ -67,6 +67,20 @@ pub enum Item {
     EndGroup,
 }
 
+impl Item {
+    /// Whether it leaves color on the page by itself.
+    pub fn is_paint(&self) -> bool {
+        matches!(
+            self,
+            Item::Fill { .. }
+                | Item::Glyph { .. }
+                | Item::Stroke { .. }
+                | Item::Picture { .. }
+                | Item::Stencil { .. }
+        )
+    }
+}
+
 /// How a group mixes with what is below (ISO 32000-2 §11.3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blend {

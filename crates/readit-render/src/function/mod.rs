@@ -5,7 +5,7 @@ mod program;
 mod sampled;
 
 use readit_core::document::Document;
-use readit_core::object::{Dictionary, Object, Stream};
+use readit_core::object::{Dictionary, Object};
 
 use self::program::Program;
 use self::sampled::Sampled;
@@ -49,6 +49,51 @@ struct Stitched {
     pieces: Vec<(Function, Range, Range)>,
 }
 
+/// What a function is read from.
+struct Source {
+    dict: Dictionary,
+    /// Only tables and programs have it.
+    data: Option<Vec<u8>>,
+}
+
+impl Source {
+    fn read(doc: &Document, object: &Object) -> Option<Self> {
+        if let Some(stream) = doc.stream(object).ok()? {
+            let data = doc.decode_stream(&stream).ok();
+            return Some(Self {
+                dict: stream.dict,
+                data,
+            });
+        }
+        match doc.resolve(object).ok()? {
+            Object::Dictionary(dict) => Some(Self { dict, data: None }),
+            _ => None,
+        }
+    }
+}
+
+impl Kind {
+    fn read(
+        doc: &Document,
+        source: &Source,
+        domain: &[Range],
+        range: &[Range],
+        depth: usize,
+    ) -> Option<Self> {
+        let dict = &source.dict;
+        let data = source.data.as_deref();
+        match entry(doc, dict, "FunctionType") {
+            Object::Integer(0) => Sampled::read(doc, dict, data?, domain, range).map(Kind::Sampled),
+            Object::Integer(2) => Exponential::read(doc, dict).map(Kind::Exponential),
+            Object::Integer(3) => {
+                Stitched::read(doc, dict, domain[0], depth.checked_sub(1)?).map(Kind::Stitched)
+            }
+            Object::Integer(4) if !range.is_empty() => Program::read(data?).map(Kind::Program),
+            _ => None,
+        }
+    }
+}
+
 impl Function {
     /// `None` if it is broken or too large.
     pub(crate) fn read(doc: &Document, object: &Object) -> Option<Self> {
@@ -56,37 +101,13 @@ impl Function {
     }
 
     fn read_within(doc: &Document, object: &Object, depth: usize) -> Option<Self> {
-        let stream = doc.stream(object).ok()?;
-        let dict = match &stream {
-            Some(stream) => stream.dict.clone(),
-            None => match doc.resolve(object).ok()? {
-                Object::Dictionary(dict) => dict,
-                _ => return None,
-            },
-        };
-        let domain = ranges(doc, &dict, "Domain").filter(|domain| !domain.is_empty())?;
-        let range = ranges(doc, &dict, "Range").unwrap_or_default();
-        let data = |stream: Option<Stream>| doc.decode_stream(&stream?).ok();
-        let kind = match entry(doc, &dict, "FunctionType") {
-            Object::Integer(0) => {
-                Kind::Sampled(Sampled::read(doc, &dict, &data(stream)?, &domain, &range)?)
-            }
-            Object::Integer(2) => Kind::Exponential(Exponential::read(doc, &dict)?),
-            Object::Integer(3) => Kind::Stitched(Stitched::read(
-                doc,
-                &dict,
-                domain[0],
-                depth.checked_sub(1)?,
-            )?),
-            Object::Integer(4) if !range.is_empty() => {
-                Kind::Program(Program::read(&data(stream)?)?)
-            }
-            _ => return None,
-        };
+        let source = Source::read(doc, object)?;
+        let domain = ranges(doc, &source.dict, "Domain").filter(|domain| !domain.is_empty())?;
+        let range = ranges(doc, &source.dict, "Range").unwrap_or_default();
         Some(Self {
+            kind: Kind::read(doc, &source, &domain, &range, depth)?,
             domain,
             range,
-            kind,
         })
     }
 

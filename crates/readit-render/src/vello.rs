@@ -443,16 +443,8 @@ impl Plan {
 /// takes the blend of the group, which then has nothing to do and is `None`.
 fn lone_blend(items: &[Item], index: usize) -> Option<Blend> {
     let group_from = |start: usize| match items.get(start..start + 3)? {
-        [Item::Group { alpha: 1.0, blend }, item, Item::EndGroup] => {
-            let is_paint = matches!(
-                item,
-                Item::Fill { .. }
-                    | Item::Glyph { .. }
-                    | Item::Stroke { .. }
-                    | Item::Picture { .. }
-                    | Item::Stencil { .. }
-            );
-            is_paint.then_some(*blend)
+        [Item::Group { alpha: 1.0, blend }, item, Item::EndGroup] if item.is_paint() => {
+            Some(*blend)
         }
         _ => None,
     };

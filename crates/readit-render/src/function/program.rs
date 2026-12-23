@@ -127,19 +127,7 @@ fn read_steps(mut tokens: Scanner, depth: usize) -> Option<Vec<Step>> {
                 procedures.push(read_steps(procedure.tokens(), depth)?);
             }
             Token::Name(name) => {
-                let name = name.as_bytes();
-                match (name, std::mem::take(&mut procedures)) {
-                    (_, none) if none.is_empty() => steps.extend(read_operator(name)?),
-                    (b"if", one) => {
-                        let [yes] = <[_; 1]>::try_from(one).ok()?;
-                        steps.push(Step::Choose(yes, Vec::new()));
-                    }
-                    (b"ifelse", two) => {
-                        let [yes, no] = <[_; 2]>::try_from(two).ok()?;
-                        steps.push(Step::Choose(yes, no));
-                    }
-                    _ => return None,
-                }
+                steps.extend(read_name(name.as_bytes(), std::mem::take(&mut procedures))?);
             }
             Token::String(_) => return None,
         }
@@ -147,19 +135,33 @@ fn read_steps(mut tokens: Scanner, depth: usize) -> Option<Vec<Step>> {
     procedures.is_empty().then_some(steps)
 }
 
+/// The steps of `name`, which only takes procedures if it is a condition.
+fn read_name(name: &[u8], procedures: Vec<Vec<Step>>) -> Option<Vec<Step>> {
+    match name {
+        b"if" => {
+            let [yes] = procedures.try_into().ok()?;
+            Some(vec![Step::Choose(yes, Vec::new())])
+        }
+        b"ifelse" => {
+            let [yes, no] = procedures.try_into().ok()?;
+            Some(vec![Step::Choose(yes, no)])
+        }
+        _ if procedures.is_empty() => read_operator(name),
+        _ => None,
+    }
+}
+
 fn read_operator(name: &[u8]) -> Option<Vec<Step>> {
     let push = |number| Step::Push(Value::Number(number));
-    let operator = |name: &[u8]| {
-        let known = OPERATORS.iter().position(|(known, _)| *known == name)?;
-        Some(Step::Do(known))
+    let (before, name) = match name {
+        b"true" => return Some(vec![Step::Push(Value::Truth(true))]),
+        b"false" => return Some(vec![Step::Push(Value::Truth(false))]),
+        b"dup" => (vec![push(1.0)], &b"copy"[..]),
+        b"exch" => (vec![push(2.0), push(1.0)], &b"roll"[..]),
+        _ => (Vec::new(), name),
     };
-    Some(match name {
-        b"true" => vec![Step::Push(Value::Truth(true))],
-        b"false" => vec![Step::Push(Value::Truth(false))],
-        b"dup" => vec![push(1.0), operator(b"copy")?],
-        b"exch" => vec![push(2.0), push(1.0), operator(b"roll")?],
-        _ => vec![operator(name)?],
-    })
+    let operator = OPERATORS.iter().position(|(known, _)| *known == name)?;
+    Some(before.into_iter().chain([Step::Do(operator)]).collect())
 }
 
 /// Everything here is `None` when a value is missing or of another kind.
@@ -171,11 +173,10 @@ impl Stack {
             match step {
                 Step::Push(value) => self.0.push(*value),
                 Step::Do(operator) => self.apply(OPERATORS[*operator].1)?,
-                Step::Choose(yes, no) => match self.0.pop()? {
-                    Value::Truth(true) => self.run(yes)?,
-                    Value::Truth(false) => self.run(no)?,
-                    Value::Number(_) => return None,
-                },
+                Step::Choose(yes, no) => {
+                    let steps = if self.truth()? { yes } else { no };
+                    self.run(steps)?;
+                }
             }
             if self.0.len() > MAX_STACK {
                 return None;
@@ -186,33 +187,40 @@ impl Stack {
 
     fn apply(&mut self, operator: Operator) -> Option<()> {
         let result = match operator {
-            Operator::One(get) => Value::Number(get(self.number()?)),
-            Operator::Two(get) => {
-                let (a, b) = self.two_numbers()?;
-                Value::Number(get(a, b))
-            }
-            Operator::Compare(get) => self.compare(get)?,
-            Operator::Bits(get) => match (self.0.pop()?, self.0.pop()?) {
-                (Value::Number(b), Value::Number(a)) => {
-                    Value::Number(f64::from(get(a as i32, b as i32)))
-                }
-                (Value::Truth(b), Value::Truth(a)) => Value::Truth(get(a.into(), b.into()) == 1),
-                _ => return None,
-            },
-            Operator::Not => match self.0.pop()? {
-                Value::Number(a) => Value::Number(f64::from(!(a as i32))),
-                Value::Truth(a) => Value::Truth(!a),
-            },
-            Operator::Index => {
-                let back = self.count()?;
-                *self.0.iter().rev().nth(back)?
-            }
+            Operator::One(get) => self.number().map(|a| Value::Number(get(a))),
+            Operator::Two(get) => self.two_numbers().map(|(a, b)| Value::Number(get(a, b))),
+            Operator::Compare(get) => self.compare(get),
+            Operator::Bits(get) => self.bits(get),
+            Operator::Not => self.not(),
+            Operator::Index => self.index(),
             Operator::Pop => return self.0.pop().map(|_| ()),
             Operator::Copy => return self.copy(),
             Operator::Roll => return self.roll(),
         };
-        self.0.push(result);
+        self.0.push(result?);
         Some(())
+    }
+
+    fn bits(&mut self, get: fn(i32, i32) -> i32) -> Option<Value> {
+        match (self.0.pop()?, self.0.pop()?) {
+            (Value::Number(b), Value::Number(a)) => {
+                Some(Value::Number(f64::from(get(a as i32, b as i32))))
+            }
+            (Value::Truth(b), Value::Truth(a)) => Some(Value::Truth(get(a.into(), b.into()) == 1)),
+            _ => None,
+        }
+    }
+
+    fn not(&mut self) -> Option<Value> {
+        Some(match self.0.pop()? {
+            Value::Number(a) => Value::Number(f64::from(!(a as i32))),
+            Value::Truth(a) => Value::Truth(!a),
+        })
+    }
+
+    fn index(&mut self) -> Option<Value> {
+        let back = self.count()?;
+        self.0.iter().rev().nth(back).copied()
     }
 
     /// Two truths can only be the same or not.
@@ -241,6 +249,13 @@ impl Stack {
             self.0[first..].rotate_right(by.rem_euclid(count as i64) as usize);
         }
         Some(())
+    }
+
+    fn truth(&mut self) -> Option<bool> {
+        match self.0.pop()? {
+            Value::Truth(truth) => Some(truth),
+            Value::Number(_) => None,
+        }
     }
 
     fn number(&mut self) -> Option<f64> {
