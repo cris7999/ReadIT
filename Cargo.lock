@@ -2969,6 +2969,7 @@ dependencies = [
  "hayro-cmap",
  "hayro-jbig2",
  "hayro-jpeg2000",
+ "hayro-postscript",
  "rayon",
  "readit-core",
  "skrifa 0.50.0",

@@ -8,6 +8,7 @@ mod color;
 mod dict;
 pub mod display_list;
 mod font;
+mod function;
 pub mod geometry;
 mod image;
 mod interpreter;

@@ -47,15 +47,16 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
   comprueba las firmas que ya tiene un archivo.
 - **Formularios:** no se pueden rellenar, y no se ven los campos que no traen su
   propio dibujo.
-- **Dibujo:** patrones, sombreados, modos de fusión, máscaras y colores exactos
-  (tintas planas, funciones de transferencia, perfiles ICC). Hoy `readit render` avisa de
-  lo que falta en cada página.
+- **Dibujo:** patrones, sombreados y máscaras; `readit render` avisa si faltan en una
+  página. Los colores de imprenta son los de una prensa corriente, sin mirar el
+  perfil ICC del archivo. No se usan las funciones de transferencia, y un grupo con
+  mezclas dentro se mezcla aparte aunque debiera hacerlo con el fondo.
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
 - **Ventana:** recordar la página donde se dejó cada archivo.
 - **Páginas trampa:** hay topes de trabajo y de memoria, pero una hecha a propósito
   con millones de letras o líneas aún puede tardar unos 25 s y ocupar 1,2 GB (M6).
 - **Filtros:** Brotli.
-- **Imágenes:** colores CMYK algo más vivos de lo debido, `/Matte` (bordes ya
+- **Imágenes:** `/Matte` (bordes ya
   mezclados con un fondo) y `/Interpolate` (siempre decide ReadIT).
 - **Fuentes que no vienen en el archivo:** se usa una parecida de las 14 básicas,
   y la ventana avisa. Faltan las letras chinas, japonesas y coreanas, para las

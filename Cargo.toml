@@ -51,6 +51,7 @@ weezl = "0.2.1"
 png = "0.18.1"
 # Which characters the codes of Asian fonts are; forbids unsafe code.
 hayro-cmap = "0.1.2"
+hayro-postscript = "0.2.0"
 # Reads font files of every format; forbids unsafe code.
 skrifa = { version = "0.50.0", features = ["type1"] }
 # To search without accents nor ligatures.

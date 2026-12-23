@@ -8,6 +8,7 @@ use readit_core::object::{Dictionary, Object};
 use crate::cmyk;
 use crate::dict::{entry, number, number_array};
 use crate::display_list::Color;
+use crate::function::Function;
 
 /// How the numbers of a color become a color.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,9 +18,7 @@ pub(crate) enum ColorSpace {
     Cmyk,
     Lab(Lab),
     Indexed(Arc<Palette>),
-    /// Separation and DeviceN: amounts of so many inks. Shown as gray until
-    /// their functions are read.
-    Ink(usize),
+    Inks(Arc<Inks>),
     /// Any other space, shown as black.
     Unknown,
     Pattern,
@@ -36,6 +35,21 @@ pub(crate) struct Palette {
     is_approximate: bool,
 }
 
+/// Separation and DeviceN: amounts of inks that may be of any kind.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Inks {
+    count: usize,
+    /// If it is not known, they are shown as gray.
+    look: Option<Look>,
+}
+
+/// How inks look: the function gives their color in the space.
+#[derive(Debug, PartialEq)]
+struct Look {
+    space: ColorSpace,
+    function: Function,
+}
+
 /// CIE L*a*b*: lightness, from 0 to 100, and two axes of color.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Lab {
@@ -48,7 +62,7 @@ impl ColorSpace {
     /// `[/ICCBased 5 0 R]`.
     pub(crate) fn read(doc: &Document, object: &Object) -> Self {
         match doc.resolve(object) {
-            Ok(Object::Array(items)) if is_palette(&items) => Palette::read(doc, &items)
+            Ok(object) if is_family(&object, &[b"Indexed", b"I"]) => Palette::read(doc, &object)
                 .map_or(ColorSpace::Unknown, |palette| {
                     ColorSpace::Indexed(Arc::new(palette))
                 }),
@@ -87,13 +101,21 @@ impl ColorSpace {
                 Ok(Object::Dictionary(parameters)) => ColorSpace::Lab(Lab::read(doc, &parameters)),
                 _ => ColorSpace::Unknown,
             },
-            (b"Separation", _) => ColorSpace::Ink(1),
-            (b"DeviceN", [inks, ..]) => match doc.resolve(inks) {
-                Ok(Object::Array(inks)) if !inks.is_empty() => ColorSpace::Ink(inks.len()),
+            (b"Separation", [_, look @ ..]) => Self::inks(doc, 1, look),
+            (b"DeviceN", [inks, look @ ..]) => match doc.resolve(inks) {
+                Ok(Object::Array(inks)) if !inks.is_empty() => Self::inks(doc, inks.len(), look),
                 _ => ColorSpace::Unknown,
             },
             (name, _) => Self::named(name),
         }
+    }
+
+    fn inks(doc: &Document, count: usize, look: &[Object]) -> Self {
+        let look = match look {
+            [space, function, ..] => Look::read(doc, count, space, function),
+            _ => None,
+        };
+        ColorSpace::Inks(Arc::new(Inks { count, look }))
     }
 
     /// The device space with as many components as the profile: near enough
@@ -125,7 +147,8 @@ impl ColorSpace {
     /// Whether its colors are only an approximation.
     pub(crate) fn is_approximate(&self) -> bool {
         match self {
-            ColorSpace::Ink(_) | ColorSpace::Unknown => true,
+            ColorSpace::Unknown => true,
+            ColorSpace::Inks(inks) => inks.look.is_none(),
             ColorSpace::Indexed(palette) => palette.is_approximate,
             _ => false,
         }
@@ -137,7 +160,7 @@ impl ColorSpace {
             ColorSpace::Gray | ColorSpace::Indexed(_) => Some(1),
             ColorSpace::Rgb | ColorSpace::Lab(_) => Some(3),
             ColorSpace::Cmyk => Some(4),
-            ColorSpace::Ink(inks) => Some(*inks),
+            ColorSpace::Inks(inks) => Some(inks.count),
             ColorSpace::Unknown | ColorSpace::Pattern => None,
         }
     }
@@ -181,8 +204,9 @@ impl ColorSpace {
                 let last = palette.colors.len() - 1;
                 Some(palette.colors[(*number as usize).min(last)])
             }
-            (ColorSpace::Ink(_), inks) => {
-                Some([1.0 - inks.iter().map(unit).fold(0.0, f32::max); 3])
+            (ColorSpace::Inks(inks), amounts) if amounts.len() >= inks.count => {
+                let look = inks.look.as_ref().and_then(|look| look.rgb(amounts));
+                look.or_else(|| Some([1.0 - amounts.iter().map(unit).fold(0.0, f32::max); 3]))
             }
             (ColorSpace::Unknown, _) => Some([0.0; 3]),
             _ => None,
@@ -195,6 +219,7 @@ impl ColorSpace {
             ColorSpace::Pattern => None,
             ColorSpace::Indexed(_) => self.color(&[0.0]),
             ColorSpace::Cmyk => self.color(&[0.0, 0.0, 0.0, 1.0]),
+            ColorSpace::Inks(inks) => self.color(&vec![1.0; inks.count]),
             _ => Some(BLACK),
         }
     }
@@ -207,14 +232,44 @@ const BLACK: Color = Color {
     alpha: 1.0,
 };
 
-fn is_palette(space: &[Object]) -> bool {
-    matches!(space, [Object::Name(name), ..] if matches!(name.as_bytes(), b"Indexed" | b"I"))
+/// Whether `space` is an array that starts with one of `names`.
+fn is_family(space: &Object, names: &[&[u8]]) -> bool {
+    match space {
+        Object::Array(items) => {
+            matches!(&items[..], [Object::Name(name), ..] if names.contains(&name.as_bytes()))
+        }
+        _ => false,
+    }
+}
+
+impl Look {
+    /// `None` if it does not work with all the ink.
+    fn read(doc: &Document, inks: usize, space: &Object, function: &Object) -> Option<Self> {
+        let space = doc.resolve(space).ok()?;
+        // Inks that look like other inks could be endless.
+        if is_family(&space, &[b"Separation", b"DeviceN"]) {
+            return None;
+        }
+        let look = Self {
+            space: ColorSpace::direct(doc, &space),
+            function: Function::read(doc, function)?,
+        };
+        let is_known = look.space != ColorSpace::Unknown;
+        (is_known && look.rgb(&vec![1.0; inks]).is_some()).then_some(look)
+    }
+
+    fn rgb(&self, inks: &[f32]) -> Option<Rgb> {
+        self.space.rgb(&self.function.call(inks)?)
+    }
 }
 
 impl Palette {
     /// `[/Indexed base last colors]`.
-    fn read(doc: &Document, items: &[Object]) -> Option<Self> {
-        let [_, base, last, colors, ..] = items else {
+    fn read(doc: &Document, space: &Object) -> Option<Self> {
+        let Object::Array(items) = space else {
+            return None;
+        };
+        let [_, base, last, colors, ..] = &items[..] else {
             return None;
         };
         let base = ColorSpace::direct(doc, &doc.resolve(base).ok()?);
@@ -307,6 +362,10 @@ mod tests {
             "/DeviceRGB",
             "[/Indexed 7 0 R 1 <00>]",
             "<< /Length 3 >>\nstream\n\x01\x02\x03\nendstream",
+            "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0.5 0] /N 1 >>",
+            "[/Separation /Endless 10 0 R 9 0 R]",
+            "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length 11 >>\n\
+             stream\n{ 1 index }\nendstream",
         ]))
         .expect("should open");
         ColorSpace::read(&doc, &parse_object(space.as_bytes()).expect("valid space"))
@@ -326,8 +385,6 @@ mod tests {
             ("[/ICCBased 4 0 R]", ColorSpace::Cmyk),
             ("[/ICCBased 5 0 R]", ColorSpace::Unknown),
             ("[/ICCBased 6 0 R]", ColorSpace::Unknown),
-            ("[/Separation /Gold /DeviceCMYK 9 0 R]", ColorSpace::Ink(1)),
-            ("[/DeviceN [/A /B] /DeviceCMYK 9 0 R]", ColorSpace::Ink(2)),
             ("[/DeviceN /A /DeviceCMYK 9 0 R]", ColorSpace::Unknown),
             ("[/Pattern /DeviceRGB]", ColorSpace::Pattern),
             // A palette of palettes, here endless, means nothing.
@@ -354,8 +411,6 @@ mod tests {
             rgb(ColorSpace::Cmyk, &[1.0, 0.5, 0.0, 0.5]),
             cmyk::rgb([1.0, 0.5, 0.0, 0.5])
         );
-        assert_eq!(rgb(ColorSpace::Ink(2), &[0.25, 0.75]), [0.25; 3]);
-        assert_eq!(rgb(ColorSpace::Ink(1), &[7.0]), [0.0; 3]);
         assert_eq!(rgb(ColorSpace::Unknown, &[1.0]), [0.0; 3]);
         assert_eq!(ColorSpace::Rgb.color(&[1.0, 1.0]), None);
         assert_eq!(ColorSpace::Cmyk.color(&[1.0; 3]), None);
@@ -385,6 +440,42 @@ mod tests {
     }
 
     #[test]
+    fn inks_look_as_their_function_says() {
+        let gold = read("[/Separation /Gold /DeviceRGB 9 0 R]");
+        assert_eq!(gold.components(), Some(1));
+        assert_eq!(bytes(&gold, &[0.0]), [255; 3]);
+        assert_eq!(bytes(&gold, &[1.0]), [255, 128, 0]);
+        assert_eq!(gold.initial_color(), gold.color(&[1.0]), "all the ink");
+        assert_eq!(gold.color(&[]), None);
+        assert!(!gold.is_approximate());
+        let two = read("[/DeviceN [/A /B] /DeviceRGB 11 0 R]");
+        assert_eq!(two.components(), Some(2));
+        assert_eq!(bytes(&two, &[1.0, 0.0]), [255, 0, 255]);
+        let palette = read("[/Indexed [/Separation /Gold /DeviceRGB 9 0 R] 1 <00FF>]");
+        assert_eq!(bytes(&palette, &[1.0]), [255, 128, 0]);
+        assert!(!palette.is_approximate());
+    }
+
+    #[test]
+    fn inks_that_cannot_be_known_are_gray() {
+        for space in [
+            "[/DeviceN [/A /B] /DeviceRGB 99 0 R]",
+            "[/DeviceN [/A /B] /DeviceRGB]",
+            // The function gives too few numbers, or the space has no light.
+            "[/DeviceN [/A /B] /DeviceCMYK 11 0 R]",
+            "[/DeviceN [/A /B] /Pattern 11 0 R]",
+            "[/DeviceN [/A /B] 10 0 R 11 0 R]",
+        ] {
+            let inks = read(space);
+            assert_eq!(inks.components(), Some(2), "{space}");
+            assert_eq!(bytes(&inks, &[0.25, 0.75]), [64; 3], "{space}");
+            assert!(inks.is_approximate(), "{space}");
+        }
+        assert_eq!(bytes(&read("10 0 R"), &[7.0]), [0; 3]);
+        assert_eq!(read("[/DeviceN [] /DeviceRGB 11 0 R]"), ColorSpace::Unknown);
+    }
+
+    #[test]
     fn lab_colors_become_rgb() {
         let lab = read("[/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>]");
         assert_eq!(bytes(&lab, &[100.0, 0.0, 0.0]), [255; 3]);
@@ -411,12 +502,12 @@ mod tests {
         assert_eq!(read("[/Indexed /G 1 <00>]").ranges(4), [(0.0, 15.0)]);
         assert_eq!(ColorSpace::Unknown.components(), None);
         assert_eq!(ColorSpace::Pattern.components(), None);
-        assert_eq!(ColorSpace::Ink(2).components(), Some(2));
+        let inks = read("[/DeviceN [/A /B] /DeviceCMYK 11 0 R]");
+        assert_eq!(inks.ranges(8), [(0.0, 1.0); 2]);
     }
 
     #[test]
     fn only_some_spaces_are_approximate() {
-        assert!(ColorSpace::Ink(1).is_approximate());
         assert!(ColorSpace::Unknown.is_approximate());
         assert!(!ColorSpace::Rgb.is_approximate());
     }

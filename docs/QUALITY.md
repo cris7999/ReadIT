@@ -176,6 +176,12 @@ Se dibuja la página 1 de cada archivo a 72 ppp con `readit render` y con PDFium
 (`pypdfium2`), quitándole a PDFium las imágenes y los sombreados, que ReadIT
 todavía no dibuja.
 
+**Con mezclas, tintas y colores de imprenta (2026-12-23):** 1097 páginas comparadas
+antes y después: 46 se parecen más a PDFium, ninguna menos, y la diferencia media
+baja de 8,35 a 7,30. En 607 es de 1 o menos sobre 255, y en 821 de 3 o menos. En
+3600 mezclas de tinta al azar, la diferencia típica es 1 y la mayor 6. Los mapas
+geológicos de Marte y Alaska se revisaron a ojo. Tardan y ocupan lo mismo.
+
 **Con anotaciones (2026-12-22):** al dibujar sellos, firmas y campos cambian 142
 archivos. 137 se parecen más a PDFium, y la diferencia media en ellos baja de 6,35 a
 1,86.

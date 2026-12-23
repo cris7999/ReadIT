@@ -16,6 +16,7 @@ hayro-ccitt.workspace = true
 hayro-cmap.workspace = true
 hayro-jbig2.workspace = true
 hayro-jpeg2000.workspace = true
+hayro-postscript.workspace = true
 skrifa.workspace = true
 unicode-normalization.workspace = true
 rayon.workspace = true

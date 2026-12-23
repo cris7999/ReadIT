@@ -68,6 +68,8 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Display list** | Representación intermedia de ReadIT: lista de órdenes de dibujo ya interpretadas, independiente del rasterizador. |
 | **Form XObject** | Trozo de contenido con sus propios recursos que se dibuja como una unidad (`Do`), a menudo repetido. |
 | **Transparency group** | Form que se dibuja aparte y luego se coloca en la página con una sola opacidad. |
+| **Blend** | Cómo se mezcla lo que se pinta con lo de debajo: taparlo, oscurecerlo como la tinta (*multiply*), aclararlo… |
+| **Isolated group** | *Transparency group* cuyo contenido no se mezcla con lo que hay debajo del grupo. |
 | **Layer** | Capa que se puede ocultar (*optional content*, `/OCG`); un `/OCMD` agrupa varias con una regla. |
 | **Clip** | Recorte: solo se dibuja lo que cae dentro de él. |
 | **Font program** | El archivo de una fuente (TrueType, Type 1 o CFF), normalmente dentro del PDF. Está detrás de un *trait*. |
@@ -80,6 +82,9 @@ Referencia: ISO 32000-2 (PDF 2.0).
 | **Sample** | Cada uno de los números de un píxel, antes de ser un color. |
 | **Picture** | Imagen lista para dibujar: colores y, si la tiene, opacidad. |
 | **Stencil** | Imagen de un bit que dice dónde pintar con el color actual (`/ImageMask`). |
+| **CMYK** | Color de imprenta: cantidades de tinta cian, magenta, amarilla y negra. Se pasa a pantalla con una tabla. |
+| **Inks / look** | Tintas de cualquier clase (`Separation`, `DeviceN`) y cómo se ven: una función que da su color en otro espacio. |
+| **Function** | Cálculo escrito en el PDF que convierte unos números en otros: una tabla, una curva, varias unidas o un programa pequeño. |
 | **Palette** | Lista numerada de colores (`Indexed`); cada píxel guarda solo el número. |
 | **Page text** | Las letras de una página en su orden, con el lugar de cada una, para buscarlas y copiarlas. |
 | **ToUnicode** | Tabla de una fuente que dice qué carácter es cada código; sin ella hay que deducirlo. |
