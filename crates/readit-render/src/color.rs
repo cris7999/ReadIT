@@ -5,6 +5,7 @@ use std::sync::Arc;
 use readit_core::document::Document;
 use readit_core::object::{Dictionary, Object};
 
+use crate::cmyk;
 use crate::dict::{entry, number, number_array};
 use crate::display_list::Color;
 
@@ -172,8 +173,7 @@ impl ColorSpace {
             (ColorSpace::Gray, [gray, ..]) => Some([unit(gray); 3]),
             (ColorSpace::Rgb, [red, green, blue, ..]) => Some([red, green, blue].map(unit)),
             (ColorSpace::Cmyk, [cyan, magenta, yellow, black, ..]) => {
-                let light = 1.0 - unit(black);
-                Some([cyan, magenta, yellow].map(|ink| (1.0 - unit(ink)) * light))
+                Some(cmyk::rgb([cyan, magenta, yellow, black].map(unit)))
             }
             (ColorSpace::Lab(lab), [lightness, a, b, ..]) => Some(lab.rgb(*lightness, *a, *b)),
             (ColorSpace::Indexed(palette), [number, ..]) => {
@@ -194,6 +194,7 @@ impl ColorSpace {
         match self {
             ColorSpace::Pattern => None,
             ColorSpace::Indexed(_) => self.color(&[0.0]),
+            ColorSpace::Cmyk => self.color(&[0.0, 0.0, 0.0, 1.0]),
             _ => Some(BLACK),
         }
     }
@@ -351,7 +352,7 @@ mod tests {
         assert_eq!(rgb(ColorSpace::Rgb, &[0.5, -3.0, 9.0]), [0.5, 0.0, 1.0]);
         assert_eq!(
             rgb(ColorSpace::Cmyk, &[1.0, 0.5, 0.0, 0.5]),
-            [0.0, 0.25, 0.5]
+            cmyk::rgb([1.0, 0.5, 0.0, 0.5])
         );
         assert_eq!(rgb(ColorSpace::Ink(2), &[0.25, 0.75]), [0.25; 3]);
         assert_eq!(rgb(ColorSpace::Ink(1), &[7.0]), [0.0; 3]);

@@ -3,6 +3,7 @@
 //! Content streams become a display list; a rasterizer behind a trait turns
 //! the display list into pixels, so the backend can be swapped.
 
+mod cmyk;
 mod color;
 mod dict;
 pub mod display_list;

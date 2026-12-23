@@ -231,7 +231,7 @@ mod tests {
                 &ColorSpace::Cmyk,
                 &inverted
             ),
-            rgb(&[0, 255, 255, 0, 255, 255])
+            rgb(&[0, 174, 239, 0, 174, 239])
         );
     }
 }
