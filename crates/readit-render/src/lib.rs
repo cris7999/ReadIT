@@ -21,4 +21,4 @@ mod state;
 mod text;
 pub mod vello;
 
-pub use interpreter::{area_in_page, display_list, page_size, page_text, shown_area};
+pub use interpreter::{Cache, area_in_page, display_list, page_size, page_text, shown_area};

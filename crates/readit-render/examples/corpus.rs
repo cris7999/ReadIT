@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use readit_core::document::Document;
 use readit_render::rasterizer::Rasterizer;
 use readit_render::vello::VelloCpu;
-use readit_render::{display_list, page_text};
+use readit_render::{Cache, page_text};
 
 const PAGES: usize = 3;
 const SCALE: f64 = 2.0;
@@ -44,9 +44,10 @@ fn measure(file: &Path) {
         return;
     };
     let mut rasterizer = VelloCpu::default();
+    let mut cache = Cache::default();
     for (number, page) in (1..).zip(pages.iter().take(PAGES)) {
         let mut hasher = DefaultHasher::new();
-        let (list, read) = timed(|| display_list(&doc, page));
+        let (list, read) = timed(|| cache.display_list(&doc, page));
         let (image, draw) = timed(|| rasterizer.render(list.as_ref().ok()?, SCALE).ok());
         // What is missing counts too: a limit may hide it.
         if let Ok(list) = &list {

@@ -17,7 +17,7 @@ use crate::dict::{entry, number, number_array};
 use crate::display_list::{Blend, Color, DisplayList, FillRule, Item, Shape, Skipped};
 use crate::font::{Font, Meanings};
 use crate::geometry::{Matrix, Path, Point};
-use crate::image::{Image, read_ahead};
+use crate::image::{Image, KeptImages, read_ahead};
 use crate::layers::Layers;
 use crate::page_text::{Area, PageText, TextReader};
 use crate::resources::{FontEntry, Form, Group, Resources, XObject};
@@ -54,25 +54,46 @@ const PAINTING: [(&[u8], bool, Option<FillRule>, bool); 10] = [
 /// What `page` draws. Operators that cannot be understood are ignored, as
 /// other readers do; a page over the limits is cut short.
 pub fn display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
-    display_list_within(doc, page, MAX_PARTS)
+    Cache::default().display_list(doc, page)
 }
 
-fn display_list_within(doc: &Document, page: &Page, max_parts: usize) -> Result<DisplayList> {
-    let interpreter = run_page(doc, page, max_parts, None)?;
-    let (width, height) = page_size(page);
-    Ok(DisplayList {
-        width,
-        height,
-        items: interpreter.items,
-        skipped: interpreter.skipped,
-    })
+/// What the pages of a document share, kept to read it only once. Each
+/// document needs its own.
+#[derive(Debug, Default)]
+pub struct Cache {
+    images: KeptImages,
+}
+
+impl Cache {
+    /// The same as [`display_list`], but faster if the page has something that
+    /// was in others.
+    pub fn display_list(&mut self, doc: &Document, page: &Page) -> Result<DisplayList> {
+        self.display_list_within(doc, page, MAX_PARTS)
+    }
+
+    fn display_list_within(
+        &mut self,
+        doc: &Document,
+        page: &Page,
+        max_parts: usize,
+    ) -> Result<DisplayList> {
+        let mut interpreter = run_page(doc, page, max_parts, None, self)?;
+        self.images = std::mem::take(&mut interpreter.kept_images);
+        let (width, height) = page_size(page);
+        Ok(DisplayList {
+            width,
+            height,
+            items: interpreter.items,
+            skipped: interpreter.skipped,
+        })
+    }
 }
 
 /// The text of `page`, also what cannot be seen, such as that of scanned
 /// pages.
 pub fn page_text(doc: &Document, page: &Page) -> Result<PageText> {
     let reader = Some(TextReader::default());
-    let interpreter = run_page(doc, page, MAX_PARTS, reader)?;
+    let interpreter = run_page(doc, page, MAX_PARTS, reader, &mut Cache::default())?;
     Ok(interpreter.reader.unwrap_or_default().finish())
 }
 
@@ -83,6 +104,7 @@ fn run_page<'a>(
     page: &Page,
     max_parts: usize,
     reader: Option<TextReader>,
+    cache: &mut Cache,
 ) -> Result<Interpreter<'a>> {
     let content = doc.page_content(page)?;
     let layers = Layers::read(doc);
@@ -90,6 +112,7 @@ fn run_page<'a>(
     let (_, _, matrix) = page_space(page);
     let mut interpreter = Interpreter::new(doc, layers, matrix, max_parts);
     interpreter.reader = reader;
+    interpreter.kept_images = std::mem::take(&mut cache.images);
     interpreter.run(&content, &resources);
     interpreter.close_clips(0);
     if interpreter.reader.is_none() {
@@ -174,6 +197,8 @@ pub(crate) struct Interpreter<'a> {
     xobjects: HashMap<ObjectId, XObject>,
     /// Images read before they are drawn.
     images_ahead: HashMap<ObjectId, Image>,
+    /// Images of this page and others.
+    kept_images: KeptImages,
     /// The forms being drawn, each inside the one before.
     open_forms: Vec<ObjectId>,
     work_left: usize,
@@ -204,6 +229,7 @@ impl<'a> Interpreter<'a> {
             fonts: HashMap::new(),
             xobjects: HashMap::new(),
             images_ahead: HashMap::new(),
+            kept_images: KeptImages::default(),
             open_forms: Vec::new(),
             work_left: MAX_WORK,
             parts_left: max_parts,
@@ -221,7 +247,10 @@ impl<'a> Interpreter<'a> {
         let outer_keeps_color = std::mem::take(&mut self.keeps_color);
         self.spend(content.len(), 0);
         if self.reader.is_none() && !self.stopped {
-            let known = |id: &ObjectId| self.xobjects.contains_key(id);
+            let keeps = !resources.color_spaces.change_devices();
+            let known = |id: &ObjectId| {
+                self.xobjects.contains_key(id) || (keeps && self.kept_images.contains(id))
+            };
             let images = read_ahead(self.doc, content, resources, self.work_left, known);
             self.images_ahead.extend(images);
         }
@@ -664,10 +693,7 @@ impl<'a> Interpreter<'a> {
         if self.reader.is_some() && self.is_image(id) {
             return XObject::Nothing;
         }
-        let ahead = self.images_ahead.remove(&id).map(XObject::Image);
-        let xobject = ahead.unwrap_or_else(|| {
-            XObject::read(self.doc, &self.layers, id, resources, self.work_left)
-        });
+        let xobject = self.read_xobject(id, resources);
         let work = match &xobject {
             XObject::Form(form) => form.resources.as_ref().map_or(0, Resources::len) * FORM_WORK,
             XObject::Image(image) => image.len(),
@@ -675,6 +701,25 @@ impl<'a> Interpreter<'a> {
         };
         self.spend(work, 0);
         self.xobjects.insert(id, xobject.clone());
+        xobject
+    }
+
+    /// Reads the object `id`, unless it is an image that another page had.
+    fn read_xobject(&mut self, id: ObjectId, resources: &Resources) -> XObject {
+        let keeps = !resources.color_spaces.change_devices();
+        if keeps && let Some(image) = self.kept_images.get(id, self.work_left) {
+            return XObject::Image(image);
+        }
+        let ahead = self.images_ahead.remove(&id).map(XObject::Image);
+        let xobject = ahead.unwrap_or_else(|| {
+            XObject::read(self.doc, &self.layers, id, resources, self.work_left)
+        });
+        if let XObject::Image(image) = &xobject
+            && keeps
+            && image.is_same_everywhere()
+        {
+            self.kept_images.keep(id, image.clone());
+        }
         xobject
     }
 
@@ -725,6 +770,7 @@ impl<'a> Interpreter<'a> {
             Image::Picture {
                 picture,
                 is_approximate,
+                ..
             } => {
                 if is_approximate {
                     self.skipped.insert(Skipped::Colors);
@@ -868,6 +914,7 @@ pub(crate) mod tests {
         Blend, Color, FillRule, Item, LineCap, LineJoin, Shape, Skipped, StrokeStyle,
     };
     use crate::geometry::Segment;
+    use crate::picture::Picture;
     use readit_core::test_pdf::pdf;
 
     /// The drawing of a 100 × 200 page. `others` are objects 5, 6...
@@ -907,7 +954,8 @@ pub(crate) mod tests {
     ) -> DisplayList {
         let doc = document(catalog, page, content, others);
         let pages = doc.pages().expect("should have a page");
-        display_list_within(&doc, &pages[0], max_parts).expect("should be drawn")
+        let list = Cache::default().display_list_within(&doc, &pages[0], max_parts);
+        list.expect("should be drawn")
     }
 
     pub(crate) fn stream(entries: &str, data: &str) -> String {
@@ -1713,5 +1761,69 @@ pub(crate) mod tests {
         let list = draw_image(huge, "/I Do 0 0 1 1 re f");
         assert_eq!(list.items.len(), 1);
         assert_eq!(list.skipped, BTreeSet::from([Skipped::Images]));
+    }
+    /// The pictures of two pages with these resources, that draw the image 7.
+    fn pictures_of_two_pages(resources: [&str; 2], image: &str) -> [Arc<Picture>; 2] {
+        let page = |resources| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 5 0 R \
+                 /Resources << /XObject << /I 7 0 R >> {resources} >> >>"
+            )
+        };
+        let image =
+            format!("/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /Filter /AHx {image}");
+        let doc = Document::from_bytes(pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            &page(resources[0]),
+            &page(resources[1]),
+            &stream("", "/I Do"),
+            &stream(
+                "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /Own",
+                "A",
+            ),
+            &stream(&image, "10"),
+        ]))
+        .expect("should open");
+        let pages = doc.pages().expect("should have pages");
+        let mut cache = Cache::default();
+        [0, 1].map(|page| {
+            let list = cache.display_list(&doc, &pages[page]).expect("a page");
+            let alone = display_list(&doc, &pages[page]).expect("a page");
+            assert_eq!(list.items, alone.items);
+            match &list.items[..] {
+                [Item::Picture { picture, .. }] => picture.clone(),
+                items => panic!("should be a picture: {items:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn an_image_of_two_pages_is_read_once() {
+        let [first, second] = pictures_of_two_pages(["", ""], "/ColorSpace /DeviceGray");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn an_image_is_read_again_if_its_colors_depend_on_the_page() {
+        let inverted = "[/Indexed /DeviceGray 16 <FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF77>]";
+        let spaces = |name| {
+            ["/DeviceGray", inverted].map(|space| format!("/ColorSpace << /{name} {space} >>"))
+        };
+        for (name, image) in [
+            ("Own", "/ColorSpace /Own"),
+            ("DeviceGray", "/ColorSpace /DeviceGray"),
+        ] {
+            let [plain, other] = spaces(name);
+            let [first, second] = pictures_of_two_pages([&other, &plain], image);
+            assert_ne!(first, second, "{name}");
+            let [first, second] = pictures_of_two_pages([&plain, &other], image);
+            assert_ne!(first, second, "{name}");
+        }
+        // Its mask counts too.
+        let image = "/ColorSpace /DeviceGray /SMask 6 0 R";
+        let [plain, other] = spaces("Own");
+        let [first, second] = pictures_of_two_pages([&plain, &other], image);
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 }

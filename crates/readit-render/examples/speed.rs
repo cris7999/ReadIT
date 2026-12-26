@@ -10,7 +10,7 @@ use readit_core::document::Document;
 use readit_core::test_pdf::pdf;
 use readit_render::rasterizer::Rasterizer;
 use readit_render::vello::VelloCpu;
-use readit_render::{display_list, page_text};
+use readit_render::{Cache, display_list, page_text};
 
 /// How long each measure is repeated.
 const PATIENCE: Duration = Duration::from_millis(400);
@@ -38,9 +38,10 @@ fn main() {
     let doc = Document::from_bytes(shared()).expect("a good file");
     let pages = doc.pages().expect("good pages");
     report("shared", "read", || {
+        let mut cache = Cache::default();
         pages
             .iter()
-            .for_each(|page| drop(black_box(display_list(&doc, page))))
+            .for_each(|page| drop(black_box(cache.display_list(&doc, page))))
     });
     report("shared", "text", || {
         pages

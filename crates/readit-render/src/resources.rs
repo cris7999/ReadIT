@@ -26,6 +26,12 @@ impl ColorSpaces {
         let known = self.0.get(name).cloned();
         known.unwrap_or_else(|| ColorSpace::named(name.as_bytes()))
     }
+
+    /// Whether the page gives another meaning to a space of the format.
+    pub(crate) fn change_devices(&self) -> bool {
+        let mut names = self.0.keys();
+        names.any(|name| name.as_bytes().starts_with(b"Device"))
+    }
 }
 
 /// Read once, before the content that uses them.
