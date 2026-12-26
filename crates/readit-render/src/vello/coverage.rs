@@ -209,7 +209,8 @@ impl Coverage {
     }
 
     /// The part of each pixel that is inside, and also inside of `other`.
-    pub(super) fn mask(self, rule: Fill, other: Option<&Mask>) -> Mask {
+    /// `None` if there is nothing.
+    pub(super) fn mask(self, rule: Fill, other: Option<&Mask>) -> Option<Mask> {
         let (width, height) = self.size;
         let mut mask = Vec::with_capacity(usize::from(width) * usize::from(height));
         let rows = self.changes.chunks_exact(usize::from(width) + 2);
@@ -226,13 +227,15 @@ impl Coverage {
                 mask.push(both(covered, below));
             }
         }
-        Mask::from_parts(mask, width, height)
+        let is_seen = mask.iter().any(|part| *part > 0);
+        is_seen.then(|| Mask::from_parts(mask, width, height))
     }
 }
 
-/// One part of the other, from 0 to 255.
+/// One part of the other, from 0 to 255. It rounds like vello_cpu, since with
+/// many clips a small difference grows.
 fn both(a: u8, b: u8) -> u8 {
-    ((u16::from(a) * u16::from(b) + 127) / 255) as u8
+    ((u16::from(a) * u16::from(b) + 255) >> 8) as u8
 }
 
 /// Finds the shape of a line in pieces. They are cut in the middle of a

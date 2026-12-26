@@ -2974,6 +2974,7 @@ dependencies = [
  "readit-core",
  "skrifa 0.50.0",
  "unicode-normalization",
+ "vello_common 0.5.0",
  "vello_cpu 0.5.0",
  "zune-jpeg",
 ]
