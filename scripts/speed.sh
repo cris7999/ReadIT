@@ -11,13 +11,19 @@ example=crates/readit-render/examples/speed.rs
 work=$(mktemp -d)
 trap 'git worktree remove --force "$work/base"; rm -rf "$work"' EXIT
 git worktree add --quiet --detach "$work/base" "$base"
-# Both measure the same, though the other version measured something else.
+build_base() {
+  cargo build --quiet --release -p readit-render --example speed \
+    --manifest-path "$work/base/Cargo.toml" --target-dir target/speed
+}
+
+# Both measure the same, though the other version measured something else;
+# unless this example uses what it does not have.
 mkdir -p "$(dirname "$work/base/$example")"
 cp "$example" "$work/base/$example"
 
 cargo build --quiet --release -p readit-render --example speed
-if ! cargo build --quiet --release -p readit-render --example speed \
-  --manifest-path "$work/base/Cargo.toml" --target-dir target/speed; then
+if ! build_base 2>/dev/null \
+  && ! { git -C "$work/base" checkout --quiet -- "$example" && build_base; }; then
   echo "The version $base cannot be measured: nothing to compare."
   exit 0
 fi

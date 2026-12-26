@@ -2,6 +2,7 @@
 
 mod ahead;
 mod codec;
+mod kept;
 mod samples;
 
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use crate::picture::{Colors, Picture, Raster};
 use crate::resources::ColorSpaces;
 
 pub(crate) use ahead::read_ahead;
+pub(crate) use kept::KeptImages;
 
 /// An image ready to be drawn.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +29,9 @@ pub(crate) enum Image {
         picture: Arc<Picture>,
         /// Whether its colors are only an approximation.
         is_approximate: bool,
+        /// Whether its colors, or those of its mask, have a name that each
+        /// page explains.
+        has_page_colors: bool,
     },
 }
 
@@ -53,7 +58,18 @@ impl Image {
         Some(Image::Picture {
             picture: Arc::new(picture),
             is_approximate,
+            has_page_colors: has_page_colors(doc, &stream.dict),
         })
+    }
+
+    /// Whether it looks the same in every page.
+    pub(crate) fn is_same_everywhere(&self) -> bool {
+        match self {
+            Image::Stencil(_) => true,
+            Image::Picture {
+                has_page_colors, ..
+            } => !has_page_colors,
+        }
     }
 
     /// The bytes it takes in memory.
@@ -157,6 +173,16 @@ fn read_soft_mask(
         Colors::Gray(alpha) => Some(alpha),
         Colors::Rgb(_) => None,
     }
+}
+
+fn has_page_colors(doc: &Document, image: &Dictionary) -> bool {
+    let is_page_name = |dict: &Dictionary| match entry(doc, dict, "ColorSpace") {
+        Object::Name(name) => !name.as_bytes().starts_with(b"Device"),
+        _ => false,
+    };
+    let masks = ["SMask", "Mask"].into_iter();
+    let mut masks = masks.filter_map(|key| doc.stream(image.get(key)?).ok()?);
+    is_page_name(image) || masks.any(|mask| is_page_name(&mask.dict))
 }
 
 fn is_stencil(doc: &Document, image: &Stream) -> bool {

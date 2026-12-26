@@ -19,7 +19,7 @@ use readit_render::display_list::{DisplayList, Skipped};
 use readit_render::page_text::{PageText, Query};
 use readit_render::rasterizer::Rasterizer;
 use readit_render::vello::VelloCpu;
-use readit_render::{area_in_page, display_list, page_size, page_text};
+use readit_render::{Cache, area_in_page, page_size, page_text};
 
 use crate::guide::{self, Heading, Link};
 use crate::search::Match;
@@ -243,6 +243,8 @@ struct Artist {
     pages: Vec<Page>,
     navigator: Navigator,
     rasterizer: VelloCpu,
+    /// What the pages share.
+    cache: Cache,
     /// The content of the pages in the last request, already interpreted.
     lists: HashMap<usize, DisplayList>,
     /// What was drawn of the last request. The window may not have it yet.
@@ -274,6 +276,7 @@ impl Artist {
             navigator: Navigator::new(&pages),
             pages,
             rasterizer: VelloCpu::default(),
+            cache: Cache::default(),
             lists: HashMap::new(),
             drawn: Vec::new(),
             pending: VecDeque::new(),
@@ -471,7 +474,10 @@ impl Artist {
         let is_kept = known.is_some() || wish.part != Part::Thumbnail;
         let list = match known {
             Some(list) => list,
-            None => display_list(&self.doc, page).map_err(|error| error.to_string())?,
+            None => {
+                let list = self.cache.display_list(&self.doc, page);
+                list.map_err(|error| error.to_string())?
+            }
         };
         let image = match wish.part {
             Part::Whole | Part::Thumbnail => self.rasterizer.render(&list, wish.scale),
