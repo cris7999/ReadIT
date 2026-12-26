@@ -19,7 +19,7 @@ use readit_render::display_list::{DisplayList, Skipped};
 use readit_render::page_text::{PageText, Query};
 use readit_render::rasterizer::Rasterizer;
 use readit_render::vello::VelloCpu;
-use readit_render::{Cache, area_in_page, page_size, page_text};
+use readit_render::{Cache, area_in_page, page_size};
 
 use crate::guide::{self, Heading, Link};
 use crate::search::Match;
@@ -412,7 +412,8 @@ impl Artist {
         if let Some(text) = self.texts.get(&page) {
             return Arc::clone(text);
         }
-        let text = self.pages.get(page).map(|page| page_text(&self.doc, page));
+        let text = self.pages.get(page);
+        let text = text.map(|page| self.cache.page_text(&self.doc, page));
         // What cannot be read has no text.
         let text = Arc::new(text.and_then(Result::ok).unwrap_or_default());
         if self.letters_left > 0 {

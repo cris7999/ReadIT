@@ -1,24 +1,24 @@
 //! Which characters the codes of a font mean, to read text and not only
 //! show it (ISO 32000-2 §9.10).
 
-use hayro_cmap::{BfString, CMap};
+use hayro_cmap::BfString;
 use readit_core::document::Document;
 use readit_core::object::{Dictionary, Object};
 
-use super::composite::{Characters, read_cmap};
+use super::composite::{Characters, SizedCMap, read_cmap};
 use super::names::{Encoding, character};
 use crate::dict::entry;
 
 pub(crate) enum Meanings {
     Simple {
         /// `/ToUnicode`.
-        by_code: Option<CMap>,
+        by_code: Option<SizedCMap>,
         /// By the names of the letters.
         by_name: Vec<Option<char>>,
     },
     Composite {
         characters: Box<Characters>,
-        cmap: Option<CMap>,
+        cmap: Option<SizedCMap>,
     },
 }
 
@@ -47,6 +47,15 @@ impl Meanings {
         Meanings::Simple {
             by_code: read_cmap(doc, &dict, "ToUnicode"),
             by_name: (0..=u8::MAX).map(by_name).collect(),
+        }
+    }
+
+    /// The bytes it takes, about, apart from what every font has.
+    pub(super) fn size(&self) -> usize {
+        let size = |map: &Option<SizedCMap>| map.as_ref().map_or(0, |map| map.size);
+        match self {
+            Meanings::Simple { by_code, .. } => size(by_code),
+            Meanings::Composite { characters, cmap } => characters.size() + size(cmap),
         }
     }
 

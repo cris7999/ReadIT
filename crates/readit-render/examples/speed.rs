@@ -44,9 +44,10 @@ fn main() {
             .for_each(|page| drop(black_box(cache.display_list(&doc, page))))
     });
     report("shared", "text", || {
+        let mut cache = Cache::default();
         pages
             .iter()
-            .for_each(|page| drop(black_box(page_text(&doc, page))))
+            .for_each(|page| drop(black_box(cache.page_text(&doc, page))))
     });
 }
 

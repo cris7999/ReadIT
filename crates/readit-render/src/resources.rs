@@ -14,7 +14,11 @@ use crate::dict::{entry, number_array, sub_dictionary};
 use crate::font::Font;
 use crate::geometry::{Matrix, Point};
 use crate::image::Image;
+use crate::kept::Weigh;
 use crate::layers::Layers;
+
+/// The bytes of a resource, about.
+const RESOURCE_SIZE: usize = 256;
 
 /// The color spaces with a name.
 #[derive(Debug, Default)]
@@ -64,6 +68,15 @@ impl Resources {
             fonts: named(&category("Font"), |object| Some(FontEntry::new(object))),
             hidden_layers: named(&category("Properties"), hidden).into_keys().collect(),
         }
+    }
+
+    /// The bytes they take, about.
+    pub(crate) fn size(&self) -> usize {
+        let own = self.fonts.values().filter_map(|font| match font {
+            FontEntry::Own(_, font) => font.get().map(Weigh::weight),
+            FontEntry::Shared(_) => None,
+        });
+        self.len() * RESOURCE_SIZE + own.sum::<usize>()
     }
 
     pub(crate) fn len(&self) -> usize {

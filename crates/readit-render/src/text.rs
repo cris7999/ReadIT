@@ -448,7 +448,8 @@ impl Interpreter<'_> {
             return known.clone();
         }
         self.spend(FONT_WORK, 0);
-        let meanings = Rc::new(Meanings::read(self.doc, &object));
+        let kept = id.and_then(|id| self.cache.meanings.get(id));
+        let meanings = kept.unwrap_or_else(|| Rc::new(Meanings::read(self.doc, &object)));
         if let Some(id) = id {
             self.meanings.insert(id, meanings.clone());
         }
@@ -462,22 +463,35 @@ impl Interpreter<'_> {
                 if let Some(known) = self.fonts.get(id) {
                     return known.clone();
                 }
-                let font = self.read_font(&Object::Reference(*id));
+                let kept = self.cache.fonts.get(*id);
+                let font = kept.unwrap_or_else(|| self.read_font(&Object::Reference(*id)));
+                self.spend_font(font.as_deref());
                 self.fonts.insert(*id, font.clone());
                 font
             }
-            FontEntry::Own(object, font) => font.get_or_init(|| self.read_font(object)).clone(),
+            FontEntry::Own(object, own) => {
+                if let Some(known) = own.get() {
+                    return known.clone();
+                }
+                let font = own.get_or_init(|| self.read_font(object)).clone();
+                self.spend_font(font.as_deref());
+                font
+            }
         }
     }
 
-    fn read_font(&mut self, object: &Object) -> Option<Rc<Font>> {
-        let font = Font::read(self.doc, &self.layers, object);
-        let file_size = match &font {
+    fn read_font(&self, object: &Object) -> Option<Rc<Font>> {
+        Font::read(self.doc, &self.layers, object).map(Rc::new)
+    }
+
+    /// Counts what reading a font costs, also if another page did it: a page
+    /// must not look different because of those seen before.
+    fn spend_font(&mut self, font: Option<&Font>) {
+        let file_size = match font {
             Some(Font::Outlined(font)) => font.file_size,
             _ => 0,
         };
         self.spend(FONT_WORK + file_size, 0);
-        font.map(Rc::new)
     }
 }
 
@@ -485,7 +499,10 @@ impl Interpreter<'_> {
 mod tests {
     use crate::display_list::{DisplayList, Item, Shape, Skipped};
     use crate::geometry::{Matrix, Point};
+    use crate::interpreter::Cache;
     use crate::interpreter::tests::{draw_page, page_document, sketch, stream};
+    use crate::kept::Weigh;
+    use readit_core::object::ObjectId;
 
     // In these fonts, made by scripts/make_test_fonts.py, A is a square half
     // as wide as the size and advances 0.6; B is a triangle and advances 0.7.
@@ -1165,5 +1182,25 @@ mod tests {
         let pages = doc.pages().expect("should have pages");
         let text = crate::page_text(&doc, &pages[0]).expect("should be read");
         assert_eq!(text.len(), 2);
+    }
+    #[test]
+    fn a_font_weighs_what_it_has_read() {
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>";
+        let map = stream("", &" ".repeat(5000));
+        let page = "/Resources << /Font << /F 5 0 R >> >>";
+        let weights = |content: &str| {
+            let doc = page_document(page, content, &[font, &map]);
+            let pages = doc.pages().expect("should have pages");
+            let mut cache = Cache::default();
+            cache.page_text(&doc, &pages[0]).expect("should be read");
+            cache.display_list(&doc, &pages[0]).expect("should be read");
+            let id = ObjectId::new(5, 0);
+            let font = cache.fonts.get(id).expect("a font").weight();
+            (font, cache.meanings.get(id).expect("meanings").weight())
+        };
+        let (one, meanings) = weights("BT /F 9 Tf (A) Tj ET");
+        let (two, _) = weights("BT /F 9 Tf (AB) Tj ET");
+        assert!(two > one, "{two} {one}");
+        assert!(meanings > 5000, "{meanings}");
     }
 }

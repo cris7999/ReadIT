@@ -61,6 +61,14 @@ impl DrawnFont {
         self.matrix.apply(end).x - self.matrix.0[4]
     }
 
+    /// The bytes it takes, about, apart from what every font has.
+    pub(super) fn size(&self) -> usize {
+        let contents = self.contents.borrow();
+        let contents: usize = contents.values().map(|content| content.len()).sum();
+        let resources = self.resources.as_ref().map_or(0, Resources::size);
+        contents + resources + size_of_val(&*self.widths)
+    }
+
     /// What draws the letter of `code`.
     pub(crate) fn content(&self, doc: &Document, code: u8) -> Option<(ObjectId, Rc<Vec<u8>>)> {
         let id = *self.letters.get(&code)?;

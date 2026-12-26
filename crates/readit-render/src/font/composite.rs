@@ -2,6 +2,7 @@
 //! into character identifiers (CIDs), and those lead to glyphs.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 
 use hayro_cmap::{BfString, CMap, CMapName, CidFamily, WritingMode, load_embedded};
 use readit_core::document::Document;
@@ -17,8 +18,34 @@ use crate::geometry::Point;
 /// How many ranges of widths to try for a CID: some files overlap a few.
 const MAX_OVERLAP: usize = 16;
 
+/// How many bytes a CMap takes for each one of its file, at most and about.
+const CMAP_GROWTH: usize = 8;
+
+/// A CMap, and how much memory it takes.
+pub(crate) struct SizedCMap {
+    map: CMap,
+    pub(super) size: usize,
+}
+
+impl SizedCMap {
+    fn new(map: CMap, file_size: usize) -> Self {
+        Self {
+            map,
+            size: file_size * CMAP_GROWTH,
+        }
+    }
+}
+
+impl Deref for SizedCMap {
+    type Target = CMap;
+
+    fn deref(&self) -> &CMap {
+        &self.map
+    }
+}
+
 pub(crate) struct CompositeFont {
-    cmap: CMap,
+    cmap: SizedCMap,
     glyphs: Glyphs,
     widths: Metrics<1>,
     default_width: f64,
@@ -41,8 +68,8 @@ enum Glyphs {
 /// What is known of the characters of a font.
 pub(crate) struct Characters {
     /// `/ToUnicode`.
-    by_code: Option<CMap>,
-    by_cid: Option<CMap>,
+    by_code: Option<SizedCMap>,
+    by_cid: Option<SizedCMap>,
     /// The codes are the characters.
     are_codes: bool,
     /// The CIDs are the glyphs of a TrueType font.
@@ -86,6 +113,18 @@ impl CompositeFont {
         self.vertical.is_some()
     }
 
+    /// The bytes it takes, about, apart from what every font has.
+    pub(super) fn size(&self) -> usize {
+        let glyphs = match &self.glyphs {
+            Glyphs::Own | Glyphs::Same => 0,
+            Glyphs::Mapped(map) => map.len(),
+            Glyphs::Characters(characters) => characters.size(),
+        };
+        let vertical = self.vertical.as_ref();
+        let vertical = vertical.map_or(0, |vertical| vertical.metrics.size());
+        self.cmap.size + glyphs + self.widths.size() + vertical
+    }
+
     /// The first letter of `text`, which is not empty, and its bytes.
     pub(crate) fn letter(&self, text: &[u8], program: &dyn FontProgram) -> (Letter, usize) {
         let (code, length) = self.code(text);
@@ -113,7 +152,7 @@ impl CompositeFont {
     /// The code at the start of `text` and its length, by the ranges of codes
     /// that the CMap has. A code in none is as long as the shortest ones.
     fn code(&self, text: &[u8]) -> (u32, usize) {
-        let maps = || std::iter::successors(Some(&self.cmap), |cmap| cmap.base());
+        let maps = || std::iter::successors(Some(&*self.cmap), |cmap| cmap.base());
         let ranges = || maps().flat_map(|cmap| cmap.codespace_ranges());
         let code = |length: usize| {
             let bytes = text.iter().take(length);
@@ -135,35 +174,45 @@ impl CompositeFont {
 }
 
 /// The CMap under `key`: one with a name, or one in the file.
-pub(super) fn read_cmap(doc: &Document, dict: &Dictionary, key: &str) -> Option<CMap> {
+pub(super) fn read_cmap(doc: &Document, dict: &Dictionary, key: &str) -> Option<SizedCMap> {
     if let Object::Name(name) = entry(doc, dict, key) {
         return named_cmap(CMapName::from_bytes(name.as_bytes()));
     }
     cmap_in_file(doc, &doc.stream(dict.get(key)?).ok()??)
 }
 
-fn cmap_in_file(doc: &Document, stream: &Stream) -> Option<CMap> {
+fn cmap_in_file(doc: &Document, stream: &Stream) -> Option<SizedCMap> {
     let data = doc.decode_stream(stream).ok()?;
     let base = match entry(doc, &stream.dict, "UseCMap") {
         Object::Name(name) => named_cmap(CMapName::from_bytes(name.as_bytes())),
         _ => None,
     };
-    match base {
-        Some(base) => CMap::parse_with_base(&data, base),
+    let base_size = base.as_ref().map_or(0, |base| base.size);
+    let map = match base {
+        Some(base) => CMap::parse_with_base(&data, base.map),
         None => CMap::parse(&data, load_embedded),
-    }
+    };
+    let mut codes = SizedCMap::new(map?, data.len());
+    codes.size += base_size;
+    Some(codes)
 }
 
-fn named_cmap(name: CMapName<'_>) -> Option<CMap> {
+fn named_cmap(name: CMapName<'_>) -> Option<SizedCMap> {
     match name.to_bytes() {
-        b"Identity-H" => Some(CMap::identity_h()),
-        b"Identity-V" => Some(CMap::identity_v()),
-        _ => CMap::parse(load_embedded(name)?, load_embedded),
+        b"Identity-H" => Some(SizedCMap::new(CMap::identity_h(), 0)),
+        b"Identity-V" => Some(SizedCMap::new(CMap::identity_v(), 0)),
+        _ => {
+            let file = load_embedded(name)?;
+            Some(SizedCMap::new(
+                CMap::parse(file, load_embedded)?,
+                file.len(),
+            ))
+        }
     }
 }
 
 /// The characters of the CIDs, if they are of one of Adobe's collections.
-fn collection(doc: &Document, descendant: &Dictionary) -> Option<CMap> {
+fn collection(doc: &Document, descendant: &Dictionary) -> Option<SizedCMap> {
     let info = sub_dictionary(doc, descendant, "CIDSystemInfo");
     let text = |key| match entry(doc, &info, key) {
         Object::String(text) => text.as_bytes().to_vec(),
@@ -218,11 +267,16 @@ impl Characters {
         }
     }
 
+    pub(super) fn size(&self) -> usize {
+        let maps = [&self.by_code, &self.by_cid];
+        maps.into_iter().flatten().map(|map| map.size).sum()
+    }
+
     pub(super) fn text(&self, code: u32, cid: u32) -> Option<BfString> {
         if self.are_codes {
             return char::from_u32(code).map(BfString::Char);
         }
-        let find = |map: &Option<CMap>, code| map.as_ref()?.lookup_bf_string(code);
+        let find = |map: &Option<SizedCMap>, code| map.as_ref()?.lookup_bf_string(code);
         find(&self.by_code, code).or_else(|| find(&self.by_cid, cid))
     }
 
@@ -287,6 +341,15 @@ impl<const N: usize> Metrics<N> {
             ranges.insert(first, range);
         }
         Self { ranges }
+    }
+
+    /// The bytes they take, about.
+    fn size(&self) -> usize {
+        let each = self.ranges.values().map(|range| match range {
+            Range::Each(values) => size_of_val(&**values),
+            Range::Alike(..) => 0,
+        });
+        self.ranges.len() * 2 * size_of::<Range<N>>() + each.sum::<usize>()
     }
 
     fn get(&self, cid: u32) -> Option<[f64; N]> {

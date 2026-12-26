@@ -12,6 +12,7 @@ mod function;
 pub mod geometry;
 mod image;
 mod interpreter;
+mod kept;
 mod layers;
 pub mod page_text;
 pub mod picture;

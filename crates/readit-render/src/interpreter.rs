@@ -17,7 +17,8 @@ use crate::dict::{entry, number, number_array};
 use crate::display_list::{Blend, Color, DisplayList, FillRule, Item, Shape, Skipped};
 use crate::font::{Font, Meanings};
 use crate::geometry::{Matrix, Path, Point};
-use crate::image::{Image, KeptImages, read_ahead};
+use crate::image::{Image, read_ahead};
+use crate::kept::Kept;
 use crate::layers::Layers;
 use crate::page_text::{Area, PageText, TextReader};
 use crate::resources::{FontEntry, Form, Group, Resources, XObject};
@@ -59,9 +60,11 @@ pub fn display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
 
 /// What the pages of a document share, kept to read it only once. Each
 /// document needs its own.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Cache {
-    images: KeptImages,
+    pub(crate) images: Kept<Image>,
+    pub(crate) fonts: Kept<Option<Rc<Font>>>,
+    pub(crate) meanings: Kept<Rc<Meanings>>,
 }
 
 impl Cache {
@@ -77,8 +80,7 @@ impl Cache {
         page: &Page,
         max_parts: usize,
     ) -> Result<DisplayList> {
-        let mut interpreter = run_page(doc, page, max_parts, None, self)?;
-        self.images = std::mem::take(&mut interpreter.kept_images);
+        let interpreter = self.run_page(doc, page, max_parts, None)?;
         let (width, height) = page_size(page);
         Ok(DisplayList {
             width,
@@ -87,38 +89,52 @@ impl Cache {
             skipped: interpreter.skipped,
         })
     }
+
+    /// The same as [`page_text`], but faster if the page has fonts that were
+    /// in others.
+    pub fn page_text(&mut self, doc: &Document, page: &Page) -> Result<PageText> {
+        let reader = Some(TextReader::default());
+        let interpreter = self.run_page(doc, page, MAX_PARTS, reader)?;
+        Ok(interpreter.reader.unwrap_or_default().finish())
+    }
+
+    /// Runs the whole content of `page`: to read it if there is a `reader`,
+    /// or else to draw it.
+    fn run_page<'a>(
+        &mut self,
+        doc: &'a Document,
+        page: &Page,
+        max_parts: usize,
+        reader: Option<TextReader>,
+    ) -> Result<Interpreter<'a>> {
+        let content = doc.page_content(page)?;
+        let layers = Layers::read(doc);
+        let resources = Resources::read(doc, &layers, &page.resources);
+        let (_, _, matrix) = page_space(page);
+        let mut interpreter = Interpreter::new(doc, layers, matrix, max_parts);
+        interpreter.reader = reader;
+        interpreter.cache = std::mem::take(self);
+        interpreter.run(&content, &resources);
+        interpreter.close_clips(0);
+        if interpreter.reader.is_none() {
+            interpreter.draw_annotations(page, matrix);
+        }
+        *self = std::mem::take(&mut interpreter.cache);
+        // They weigh more now, with the letters of this page.
+        for (id, font) in interpreter.fonts.drain() {
+            self.fonts.keep(id, font);
+        }
+        for (id, meanings) in interpreter.meanings.drain() {
+            self.meanings.keep(id, meanings);
+        }
+        Ok(interpreter)
+    }
 }
 
 /// The text of `page`, also what cannot be seen, such as that of scanned
 /// pages.
 pub fn page_text(doc: &Document, page: &Page) -> Result<PageText> {
-    let reader = Some(TextReader::default());
-    let interpreter = run_page(doc, page, MAX_PARTS, reader, &mut Cache::default())?;
-    Ok(interpreter.reader.unwrap_or_default().finish())
-}
-
-/// Runs the whole content of `page`: to read it if there is a `reader`, or
-/// else to draw it.
-fn run_page<'a>(
-    doc: &'a Document,
-    page: &Page,
-    max_parts: usize,
-    reader: Option<TextReader>,
-    cache: &mut Cache,
-) -> Result<Interpreter<'a>> {
-    let content = doc.page_content(page)?;
-    let layers = Layers::read(doc);
-    let resources = Resources::read(doc, &layers, &page.resources);
-    let (_, _, matrix) = page_space(page);
-    let mut interpreter = Interpreter::new(doc, layers, matrix, max_parts);
-    interpreter.reader = reader;
-    interpreter.kept_images = std::mem::take(&mut cache.images);
-    interpreter.run(&content, &resources);
-    interpreter.close_clips(0);
-    if interpreter.reader.is_none() {
-        interpreter.draw_annotations(page, matrix);
-    }
-    Ok(interpreter)
+    Cache::default().page_text(doc, page)
 }
 
 /// Where a box of `page` is once the page is shown.
@@ -197,8 +213,8 @@ pub(crate) struct Interpreter<'a> {
     xobjects: HashMap<ObjectId, XObject>,
     /// Images read before they are drawn.
     images_ahead: HashMap<ObjectId, Image>,
-    /// Images of this page and others.
-    kept_images: KeptImages,
+    /// What this page may share with others.
+    pub(crate) cache: Cache,
     /// The forms being drawn, each inside the one before.
     open_forms: Vec<ObjectId>,
     work_left: usize,
@@ -229,7 +245,7 @@ impl<'a> Interpreter<'a> {
             fonts: HashMap::new(),
             xobjects: HashMap::new(),
             images_ahead: HashMap::new(),
-            kept_images: KeptImages::default(),
+            cache: Cache::default(),
             open_forms: Vec::new(),
             work_left: MAX_WORK,
             parts_left: max_parts,
@@ -249,7 +265,7 @@ impl<'a> Interpreter<'a> {
         if self.reader.is_none() && !self.stopped {
             let keeps = !resources.color_spaces.change_devices();
             let known = |id: &ObjectId| {
-                self.xobjects.contains_key(id) || (keeps && self.kept_images.contains(id))
+                self.xobjects.contains_key(id) || (keeps && self.cache.images.contains(id))
             };
             let images = read_ahead(self.doc, content, resources, self.work_left, known);
             self.images_ahead.extend(images);
@@ -707,7 +723,10 @@ impl<'a> Interpreter<'a> {
     /// Reads the object `id`, unless it is an image that another page had.
     fn read_xobject(&mut self, id: ObjectId, resources: &Resources) -> XObject {
         let keeps = !resources.color_spaces.change_devices();
-        if keeps && let Some(image) = self.kept_images.get(id, self.work_left) {
+        if keeps
+            && let Some(image) = self.cache.images.get(id)
+            && image.len() <= self.work_left
+        {
             return XObject::Image(image);
         }
         let ahead = self.images_ahead.remove(&id).map(XObject::Image);
@@ -718,7 +737,7 @@ impl<'a> Interpreter<'a> {
             && keeps
             && image.is_same_everywhere()
         {
-            self.kept_images.keep(id, image.clone());
+            self.cache.images.keep(id, image.clone());
         }
         xobject
     }
@@ -1825,5 +1844,53 @@ pub(crate) mod tests {
         let [plain, other] = spaces("Own");
         let [first, second] = pictures_of_two_pages([&plain, &other], image);
         assert!(!Arc::ptr_eq(&first, &second));
+    }
+    #[test]
+    fn pages_that_share_fonts_and_images_read_them_once() {
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 5 0 R \
+             /Resources << /Font << /F 6 0 R /T 7 0 R >> /XObject << /I 9 0 R >> >> >>";
+        let image =
+            "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+        let doc = Document::from_bytes(pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            page,
+            page,
+            &stream("", "BT /F 9 Tf (A) Tj /T 9 Tf (A) Tj ET /I Do"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Type /Font /Subtype /Type3 /FontMatrix [1 0 0 1 0 0] /FirstChar 65 \
+             /Widths [1] /Encoding << /Differences [65 /A] >> /CharProcs << /A 8 0 R >> >>",
+            &stream("", "1 0 d0 0 0 1 1 re f"),
+            &stream(image, "A"),
+        ]))
+        .expect("should open");
+        let pages = doc.pages().expect("should have pages");
+        let mut cache = Cache::default();
+        for is_text in [false, true] {
+            let reader = || is_text.then(TextReader::default);
+            let run = |cache: &mut Cache, page: usize| {
+                let result = cache.run_page(&doc, &pages[page], MAX_PARTS, reader());
+                result.expect("a good page")
+            };
+            let first = run(&mut cache, 0);
+            let second = run(&mut cache, 1);
+            let alone = run(&mut Cache::default(), 1);
+            assert_eq!(second.items, alone.items);
+            // The limits of a page do not depend on those seen before.
+            assert_eq!(second.work_left, alone.work_left);
+            assert_eq!(second.parts_left, alone.parts_left);
+            let letter = |page: &Interpreter| match page.items.first() {
+                Some(Item::Glyph { shape, .. }) => shape.path.clone(),
+                other => panic!("should be a letter: {other:?}"),
+            };
+            if !is_text {
+                assert!(Arc::ptr_eq(&letter(&first), &letter(&second)));
+                assert!(!Arc::ptr_eq(&letter(&first), &letter(&alone)));
+            }
+        }
+        for id in [6, 7].map(|number| ObjectId::new(number, 0)) {
+            assert!(cache.fonts.contains(&id));
+            assert!(cache.meanings.contains(&id));
+        }
     }
 }

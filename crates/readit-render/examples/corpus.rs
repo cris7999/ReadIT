@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use readit_core::document::Document;
+use readit_render::Cache;
 use readit_render::rasterizer::Rasterizer;
 use readit_render::vello::VelloCpu;
-use readit_render::{Cache, page_text};
 
 const PAGES: usize = 3;
 const SCALE: f64 = 2.0;
@@ -56,7 +56,7 @@ fn measure(file: &Path) {
         if let Some(image) = image {
             (image.width, image.height, image.rgba).hash(&mut hasher);
         }
-        let (text, find) = timed(|| page_text(&doc, page));
+        let (text, find) = timed(|| cache.page_text(&doc, page));
         format!("{text:?}").hash(&mut hasher);
         let [read, draw, find] = [read, draw, find].map(|time| time.as_secs_f64() * 1e3);
         let hash = hasher.finish();

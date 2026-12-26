@@ -2,7 +2,6 @@
 
 mod ahead;
 mod codec;
-mod kept;
 mod samples;
 
 use std::sync::Arc;
@@ -14,11 +13,11 @@ use crate::color::ColorSpace;
 use crate::dict::{entry, number, number_array};
 use crate::image::codec::{Decoded, decode};
 use crate::image::samples::Samples;
+use crate::kept::Weigh;
 use crate::picture::{Colors, Picture, Raster};
 use crate::resources::ColorSpaces;
 
 pub(crate) use ahead::read_ahead;
-pub(crate) use kept::KeptImages;
 
 /// An image ready to be drawn.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +77,12 @@ impl Image {
             Image::Stencil(stencil) => stencil.bytes().len(),
             Image::Picture { picture, .. } => picture.len(),
         }
+    }
+}
+
+impl Weigh for Image {
+    fn weight(&self) -> usize {
+        self.len()
     }
 }
 
