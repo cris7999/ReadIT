@@ -14,7 +14,10 @@ use readit_render::vello::VelloCpu;
 /// The name, the content of a form, and how many times it is drawn.
 type Trap = (&'static str, fn() -> String, usize);
 
-const TRAPS: [Trap; 7] = [
+/// How many groups `nested` has, one inside another.
+const NESTED: usize = 20;
+
+const TRAPS: [Trap; 9] = [
     ("letters", letters, 500),
     ("large-letters", large_letters, 200),
     ("lines", lines, 250),
@@ -22,6 +25,8 @@ const TRAPS: [Trap; 7] = [
     ("curves", curves, 50),
     ("clips", clips, 500),
     ("group", group, 1),
+    ("mixed", mixed, 1),
+    ("nested", nested, 1),
 ];
 
 fn main() {
@@ -34,29 +39,40 @@ fn main() {
     let form = content();
     let calls = "/X Do ".repeat(*times);
     let font = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
-    let file = pdf(&[
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        &format!(
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R \
              /Resources << {font} /XObject << /X 5 0 R >> >> >>"
         ),
-        &stream("", &calls),
-        &stream(
+        stream("", &calls),
+        stream(
             &format!(
                 "/Subtype /Form /BBox [0 0 595 842] /Resources << {font} \
-                 /ExtGState << /Half << /ca 0.5 >> >> /XObject << /Group 6 0 R >> >>"
+                 /ExtGState << /Half << /ca 0.5 >> /Darken << /BM /Darken >> >> \
+                 /XObject << /Group 6 0 R /Lines 7 0 R /Nested 8 0 R >> >>"
             ),
             &form,
         ),
-        &stream(
+        stream(
             "/Subtype /Form /Group << /S /Transparency >> \
              /Resources << /XObject << /Lines 7 0 R >> >>",
             &"/Lines Do ".repeat(250),
         ),
-        &stream("/Subtype /Form", &lines()),
-    ]);
-    let doc = Document::from_bytes(file).expect("a good file");
+        stream("/Subtype /Form", &lines()),
+    ];
+    let lines = "/Lines Do ".repeat(10);
+    for next in 9..9 + NESTED {
+        let resources = format!(
+            "/Subtype /Form /Group << /S /Transparency >> /Resources << \
+             /ExtGState << /Half << /ca 0.5 >> >> /XObject << /Lines 7 0 R /Next {next} 0 R >> >>"
+        );
+        objects.push(stream(&resources, &format!("{lines} /Half gs /Next Do")));
+    }
+    objects.push(stream("/Subtype /Form", ""));
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let doc = Document::from_bytes(pdf(&objects)).expect("a good file");
     let pages = doc.pages().expect("good pages");
     let start = Instant::now();
     let list = display_list(&doc, &pages[0]).expect("good content");
@@ -117,7 +133,17 @@ fn clips() -> String {
     clips.collect()
 }
 
-/// The same as `lines`, in a group that is painted at once.
+/// The same as `lines`, in a group.
 fn group() -> String {
     "/Half gs /Group Do".into()
+}
+
+/// The same as `lines`, but each one mixes with those below.
+fn mixed() -> String {
+    "/Darken gs /Lines Do ".repeat(250)
+}
+
+/// Groups inside groups, all with lines.
+fn nested() -> String {
+    "/Half gs /Nested Do".into()
 }
