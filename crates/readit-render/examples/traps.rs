@@ -17,11 +17,12 @@ type Trap = (&'static str, fn() -> String, usize);
 /// How many groups `nested` has, one inside another.
 const NESTED: usize = 20;
 
-const TRAPS: [Trap; 9] = [
+const TRAPS: [Trap; 10] = [
     ("letters", letters, 500),
     ("large-letters", large_letters, 200),
     ("lines", lines, 250),
     ("long-path", long_path, 500),
+    ("huge-path", huge_path, 1),
     ("curves", curves, 50),
     ("clips", clips, 500),
     ("group", group, 1),
@@ -120,6 +121,12 @@ fn lines() -> String {
 fn long_path() -> String {
     let lines = places(1000).map(|(x, y)| format!("{x} {y} l "));
     format!("0 0 m {} f", lines.collect::<String>())
+}
+
+/// A single line that goes everywhere.
+fn huge_path() -> String {
+    let lines = places(100_000).map(|(x, y)| format!("{x} {y} l "));
+    format!("0 0 m {} S", lines.collect::<String>())
 }
 
 fn curves() -> String {
