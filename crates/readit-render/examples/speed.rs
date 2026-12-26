@@ -34,6 +34,19 @@ fn main() {
         report(name, "draw", || rasterizer.render(&list, SCALE));
         report(name, "text", || page_text(&doc, page));
     }
+    // One page after another, as when somebody reads.
+    let doc = Document::from_bytes(shared()).expect("a good file");
+    let pages = doc.pages().expect("good pages");
+    report("shared", "read", || {
+        pages
+            .iter()
+            .for_each(|page| drop(black_box(display_list(&doc, page))))
+    });
+    report("shared", "text", || {
+        pages
+            .iter()
+            .for_each(|page| drop(black_box(page_text(&doc, page))))
+    });
 }
 
 fn report<T>(name: &str, step: &str, mut work: impl FnMut() -> T) {
@@ -117,6 +130,48 @@ fn pictures() -> Vec<u8> {
         others.push(picture(150));
     }
     page(&content, &format!("/XObject << {names} >>"), &others)
+}
+
+/// Twenty pages with the same font, that comes in the file, and logo.
+fn shared() -> Vec<u8> {
+    const COUNT: usize = 20;
+    const FONT: &[u8] = include_bytes!("../assets/fonts/FoxitSerif.pfb");
+    const SIDE: usize = 600;
+    let kids: String = (0..COUNT).map(|i| format!("{} 0 R ", i + 8)).collect();
+    let hex = |bytes: &mut dyn Iterator<Item = u8>| {
+        bytes.fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+    };
+    let logo = hex(&mut (0..SIDE * SIDE * 3).map(|i| (i * 7 % 251) as u8));
+    let words = "The quick brown fox jumps over the lazy dog. ";
+    let lines = format!("({words}{words}) Tj T* ").repeat(50);
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {COUNT} /MediaBox [0 0 595 842] \
+             /Resources << /Font << /F 4 0 R >> /XObject << /Logo 7 0 R >> >> >>"
+        ),
+        stream(
+            "",
+            &format!("q 60 0 0 60 20 770 cm /Logo Do Q BT /F 11 Tf 14 TL 20 740 Td {lines} ET"),
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Own /FontDescriptor 5 0 R >>".into(),
+        "<< /Type /FontDescriptor /FontName /Own /Flags 32 /FontFile 6 0 R >>".into(),
+        stream("/Filter /ASCIIHexDecode", &hex(&mut FONT.iter().copied())),
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {SIDE} /Height {SIDE} \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode"
+            ),
+            &logo,
+        ),
+    ];
+    let page = "<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>";
+    objects.extend(std::iter::repeat_n(page.to_string(), COUNT));
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    pdf(&objects)
 }
 
 /// A document with many pages.
