@@ -17,7 +17,7 @@ type Trap = (&'static str, fn() -> String, usize);
 /// How many groups `nested` has, one inside another.
 const NESTED: usize = 20;
 
-const TRAPS: [Trap; 10] = [
+const TRAPS: [Trap; 11] = [
     ("letters", letters, 500),
     ("large-letters", large_letters, 200),
     ("lines", lines, 250),
@@ -25,6 +25,7 @@ const TRAPS: [Trap; 10] = [
     ("huge-path", huge_path, 1),
     ("curves", curves, 50),
     ("clips", clips, 500),
+    ("nested-clips", nested_clips, 1),
     ("group", group, 1),
     ("mixed", mixed, 1),
     ("nested", nested, 1),
@@ -138,6 +139,13 @@ fn clips() -> String {
     let clips =
         places(50).map(|(x, y)| format!("q {x} {y} m 595 0 l 0 842 l W n 0 0 595 842 re f Q "));
     clips.collect()
+}
+
+/// Clips inside clips, all with edges everywhere.
+fn nested_clips() -> String {
+    let bars = (0..595).map(|x| format!("{x} 0 .5 842 re "));
+    let clip = format!("{} W n ", bars.collect::<String>());
+    format!("{} 0 0 595 842 re f", clip.repeat(300))
 }
 
 /// The same as `lines`, in a group.

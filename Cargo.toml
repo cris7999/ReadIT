@@ -59,6 +59,8 @@ unicode-normalization = "0.1.26"
 # Shares work between the cores.
 rayon = "1.11"
 # Draws paths on the CPU; forbids unsafe code.
+# The same version that vello_cpu uses: only to count what clips take.
+vello_common = { version = "0.5.0", default-features = false, features = ["std"] }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
 # The window. Linux libraries are loaded when it runs, not needed to build.
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "links", "wgpu", "wayland", "x11"] }
