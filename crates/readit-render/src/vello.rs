@@ -23,7 +23,7 @@ use crate::display_list::{
     Blend, Color, DisplayList, FillRule, Item, LineCap, LineJoin, Shape, StrokeStyle,
 };
 use crate::geometry::{Matrix, Path, Point, Segment};
-use crate::rasterizer::{Area, Image, ImageTooLarge, Rasterizer};
+use crate::rasterizer::{Area, Image, NoImage, Rasterizer, Stop};
 use crate::vello::clips::{ClipStack, Meter, Seen};
 use crate::vello::coverage::Coverage;
 use crate::vello::pictures::{PixmapKey, Place, Source};
@@ -123,13 +123,14 @@ struct OpenClip {
 }
 
 impl Rasterizer for VelloCpu {
-    fn render_area(
+    fn render_unless(
         &mut self,
         list: &DisplayList,
         scale: f64,
         area: Area,
-    ) -> Result<Image, ImageTooLarge> {
-        self.render_within(list, scale, area, LIMITS)
+        stop: &Stop,
+    ) -> Result<Image, NoImage> {
+        self.render_within(list, scale, area, LIMITS, stop)
     }
 }
 
@@ -141,9 +142,10 @@ impl VelloCpu {
         scale: f64,
         area: Area,
         limits: Limits,
-    ) -> Result<Image, ImageTooLarge> {
+        stop: &Stop,
+    ) -> Result<Image, NoImage> {
         if !area.can_be_drawn(scale) {
-            return Err(ImageTooLarge);
+            return Err(NoImage::TooLarge);
         }
         let Area { width, height, .. } = area;
         let page = Matrix([
@@ -154,7 +156,7 @@ impl VelloCpu {
             -f64::from(area.left),
             -f64::from(area.top),
         ]);
-        let plan = Plan::new(list, page, (width, height), limits);
+        let plan = Plan::new(list, page, (width, height), limits, stop);
         let row = usize::from(width) * 4;
         let mut rgba = vec![0; row * usize::from(height)];
         // Almost every page is painted at once. To weigh the items while they
@@ -175,6 +177,11 @@ impl VelloCpu {
                 let mut slice = self.slice(pixels, width, i * rows);
                 slice.run(&passes, &plan);
             }
+        }
+        if stop.is_on() {
+            // They may have layers and clips that nobody closed.
+            self.bands.clear();
+            return Err(NoImage::Stopped);
         }
         Ok(Image {
             width,
@@ -249,6 +256,9 @@ impl Slice<'_> {
     /// Paints over what there is.
     fn run(&mut self, passes: &[Pass], plan: &Plan) {
         for pass in passes {
+            if plan.stop.is_on() {
+                return;
+            }
             match pass {
                 Pass::Batch(batch) => {
                     let steps = plan.steps(batch);
@@ -336,6 +346,10 @@ impl Band {
         let mut is_seen = true;
         let mut rest = steps.iter();
         while let Some(step) = rest.next() {
+            // Then the steps may not even be all.
+            if plan.stop.is_on() {
+                return;
+            }
             match step.action {
                 Action::Open(item) => {
                     self.stack.open(item);
@@ -360,7 +374,7 @@ impl Band {
                 self.context.set_blend_mode(mix(step.blend).into());
                 let place = Affine::translate((0.0, -top));
                 if step.is_huge {
-                    self.take_huge(&step.action, place, target.size);
+                    self.take_huge(&step.action, place, target.size, plan.stop);
                 } else {
                     self.take(&step.action, place);
                 }
@@ -446,7 +460,7 @@ impl Band {
             let Item::Clip { shape, rule } = &plan.items[item] else {
                 return below.cloned();
             };
-            let mut coverage = Coverage::new(size);
+            let mut coverage = Coverage::new(size, plan.stop);
             let place = Affine::translate((0.0, -top));
             let matrix = shape.transform.then(&plan.page);
             coverage.fill(elements(&shape.path, &matrix).map(|element| place * element));
@@ -461,8 +475,8 @@ impl Band {
     }
 
     /// Does `action`, that has a huge path, in a band of this size.
-    fn take_huge(&mut self, action: &Action, place: Affine, size: (u16, u16)) {
-        let mut coverage = Coverage::new(size);
+    fn take_huge(&mut self, action: &Action, place: Affine, size: (u16, u16), stop: &Stop) {
+        let mut coverage = Coverage::new(size, stop);
         let (rule, color) = match action {
             Action::Fill {
                 outline,
@@ -891,10 +905,18 @@ struct Plan<'a> {
     has_many_clips: bool,
     /// The pictures of this page, ready to be painted.
     pixmaps: HashMap<PixmapKey, Arc<Pixmap>>,
+    /// Once it is on, what is prepared or painted may not be whole.
+    stop: &'a Stop<'a>,
 }
 
 impl<'a> Plan<'a> {
-    fn new(list: &'a DisplayList, page: Matrix, size: (u16, u16), limits: Limits) -> Self {
+    fn new(
+        list: &'a DisplayList,
+        page: Matrix,
+        size: (u16, u16),
+        limits: Limits,
+        stop: &'a Stop,
+    ) -> Self {
         let mut dashes_left = MAX_DASHES;
         let mut too_dashed = HashSet::new();
         let mut much_dashed = HashSet::new();
@@ -935,7 +957,12 @@ impl<'a> Plan<'a> {
             too_dashed,
             much_dashed,
             has_many_clips: false,
-            pixmaps: sources.into_par_iter().map(pixmap).collect(),
+            pixmaps: sources
+                .into_par_iter()
+                .filter(|_| !stop.is_on())
+                .map(pixmap)
+                .collect(),
+            stop,
         };
         // To estimate is fast, but it may be much more than the truth.
         plan.has_many_clips = plan.clips_weight() > limits.clips && plan.clips_exceed(limits.clips);
@@ -982,6 +1009,7 @@ impl<'a> Plan<'a> {
             let place = Affine::translate((0.0, -f64::from(top)));
             let mut meter = Meter::new(&most, limit, size);
             self.items.iter().enumerate().any(|(i, item)| match item {
+                _ if self.stop.is_on() => true,
                 Item::Clip { .. } if self.weight(i, item).1 => !meter.open_huge(),
                 Item::Clip { shape, rule } => {
                     let matrix = shape.transform.then(&self.page);
@@ -1049,6 +1077,7 @@ impl<'a> Plan<'a> {
         let clips = batch.clips.par_iter().copied();
         let items = clips.chain(batch.items.clone()).with_min_len(MIN_ITEMS);
         let mut steps: Vec<Step> = items
+            .filter(|_| !self.stop.is_on())
             .filter_map(|i| self.step(i, &self.items[i], lone_blend(self.items, i)?))
             .collect();
         steps.extend((0..batch.open).map(|_| Step {
@@ -1451,6 +1480,7 @@ fn path_length(path: &Path) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1574,7 +1604,7 @@ mod tests {
             assert_eq!(corner, BLACK_PIXEL);
         }
         let too_large = rasterizer.render(&list, 1e9);
-        assert_eq!(too_large, Err(ImageTooLarge));
+        assert_eq!(too_large, Err(NoImage::TooLarge));
     }
 
     #[test]
@@ -2182,7 +2212,7 @@ mod tests {
         let empty = Area { width: 0, ..area };
         assert_eq!(
             rasterizer.render_area(&list, 1.0, empty),
-            Err(ImageTooLarge)
+            Err(NoImage::TooLarge)
         );
     }
 
@@ -2318,7 +2348,8 @@ mod tests {
                 height: 300,
             };
             let mut rasterizer = VelloCpu::default();
-            let mut draw = |limits| rasterizer.render_within(&list, 2.0, area, limits);
+            let mut draw =
+                |limits| rasterizer.render_within(&list, 2.0, area, limits, &Stop::never());
             let limits = |batch, apart| Limits {
                 batch,
                 apart,
@@ -2433,11 +2464,62 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_can_stop_anywhere() {
+        // One by one, in batches, with a group apart, with many clips and with
+        // huge paths.
+        let mut items = vec![clip(rect(2.0, 2.0, 50.0, 150.0)); 3];
+        items.push(Item::Group {
+            alpha: 0.5,
+            blend: Blend::Multiply,
+        });
+        items.extend(vec![fill(spiral(9, true, true), BLACK); 5]);
+        items.push(stroke(spiral(9, false, false), wide(2.0)));
+        items.push(Item::EndGroup);
+        items.extend(vec![Item::Unclip; 3]);
+        let list = DisplayList {
+            width: 60.0,
+            height: 160.0,
+            items,
+            skipped: Default::default(),
+        };
+        let area = Area::whole(&list, 2.0).expect("small");
+        let small = Limits {
+            batch: 1000,
+            clips: 1000,
+            ..LIMITS
+        };
+        let huge = Limits {
+            segments: 5,
+            ..LIMITS
+        };
+        for limits in [LIMITS, small, huge] {
+            let mut rasterizer = VelloCpu::default();
+            let mut draw = |stop: &Stop| rasterizer.render_within(&list, 2.0, area, limits, stop);
+            let asked = AtomicUsize::new(0);
+            let ask = || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                false
+            };
+            let whole = draw(&Stop::new(&ask)).expect("small");
+            let times = asked.into_inner();
+            assert!(times > 10, "{times}");
+            for most in (0..times).step_by(times.div_ceil(40)) {
+                let asked = AtomicUsize::new(0);
+                let ask = || asked.fetch_add(1, Ordering::Relaxed) >= most;
+                assert_eq!(draw(&Stop::new(&ask)), Err(NoImage::Stopped), "{most}");
+                // Nothing is left of it.
+                assert!(draw(&Stop::never()).as_ref() == Ok(&whole), "{most}");
+            }
+        }
+    }
+
+    #[test]
     fn what_crosses_the_page_weighs_more() {
         let list = page(Vec::new());
+        let stop = Stop::never();
         let plan = |scale| {
             let page = Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]);
-            Plan::new(&list, page, (20, 10), LIMITS)
+            Plan::new(&list, page, (20, 10), LIMITS, &stop)
         };
         let weight = |shape| plan(1.0).weight(0, &fill(shape, BLACK)).0;
         let short = weight(line((0.0, 0.0), (1.0, 0.0)));
@@ -2473,7 +2555,7 @@ mod tests {
             width: 90,
             height: 210,
         };
-        let image = VelloCpu::default().render_within(&list, 1.7, area, limits);
+        let image = VelloCpu::default().render_within(&list, 1.7, area, limits, &Stop::never());
         image.expect("small")
     }
 

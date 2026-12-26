@@ -1,21 +1,15 @@
 //! The interface every rasterizer implements, so that they can be swapped.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::display_list::DisplayList;
 
 /// Turns display lists into pixels.
 pub trait Rasterizer {
     /// Draws the whole page on white, with `scale` pixels per point.
-    fn render(&mut self, list: &DisplayList, scale: f64) -> Result<Image, ImageTooLarge> {
-        let (width, height) = image_size(list.width, list.height, scale)?;
-        let whole = Area {
-            left: 0,
-            top: 0,
-            width,
-            height,
-        };
-        self.render_area(list, scale, whole)
+    fn render(&mut self, list: &DisplayList, scale: f64) -> Result<Image, NoImage> {
+        self.render_area(list, scale, Area::whole(list, scale)?)
     }
 
     /// Draws only a part of the page, the same as it is in the whole.
@@ -24,7 +18,51 @@ pub trait Rasterizer {
         list: &DisplayList,
         scale: f64,
         area: Area,
-    ) -> Result<Image, ImageTooLarge>;
+    ) -> Result<Image, NoImage> {
+        self.render_unless(list, scale, area, &Stop::never())
+    }
+
+    /// The same, but it ends early, without an image, if `stop` says so.
+    fn render_unless(
+        &mut self,
+        list: &DisplayList,
+        scale: f64,
+        area: Area,
+        stop: &Stop,
+    ) -> Result<Image, NoImage>;
+}
+
+/// Tells whether a drawing is not needed anymore.
+pub struct Stop<'a> {
+    ask: &'a (dyn Fn() -> bool + Sync),
+    is_on: AtomicBool,
+}
+
+impl<'a> Stop<'a> {
+    /// `ask` is called very often, and from several threads, until it says
+    /// yes.
+    pub fn new(ask: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self {
+            ask,
+            is_on: AtomicBool::new(false),
+        }
+    }
+
+    pub fn never() -> Self {
+        Self::new(&|| false)
+    }
+
+    /// Once it is on, it stays so.
+    pub fn is_on(&self) -> bool {
+        if self.is_on.load(Ordering::Relaxed) {
+            return true;
+        }
+        let is_on = (self.ask)();
+        if is_on {
+            self.is_on.store(true, Ordering::Relaxed);
+        }
+        is_on
+    }
 }
 
 /// A part of a page, in pixels from its left top corner.
@@ -37,6 +75,17 @@ pub struct Area {
 }
 
 impl Area {
+    /// All the pixels of a page, with `scale` pixels per point.
+    pub fn whole(list: &DisplayList, scale: f64) -> Result<Self, NoImage> {
+        let (width, height) = image_size(list.width, list.height, scale)?;
+        Ok(Self {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        })
+    }
+
     /// Whether it can be drawn, with `scale` pixels per point.
     pub fn can_be_drawn(&self, scale: f64) -> bool {
         let pixels = f64::from(self.width) * f64::from(self.height);
@@ -53,24 +102,32 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-/// The image would not fit in memory, or its scale is not a positive number.
+/// Why there is no image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageTooLarge;
+pub enum NoImage {
+    /// It would not fit in memory, or its scale is not a positive number.
+    TooLarge,
+    /// It was not needed anymore.
+    Stopped,
+}
 
-impl fmt::Display for ImageTooLarge {
+impl fmt::Display for NoImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the image would be too large")
+        f.write_str(match self {
+            NoImage::TooLarge => "the image would be too large",
+            NoImage::Stopped => "the image was not needed anymore",
+        })
     }
 }
 
-impl std::error::Error for ImageTooLarge {}
+impl std::error::Error for NoImage {}
 
 /// Most pixels of an image: 400 MB.
 const MAX_PIXELS: f64 = 100e6;
 
 /// The size in pixels of a page of `width` × `height` points: at least one
 /// pixel, and never less than the page.
-pub fn image_size(width: f64, height: f64, scale: f64) -> Result<(u16, u16), ImageTooLarge> {
+pub fn image_size(width: f64, height: f64, scale: f64) -> Result<(u16, u16), NoImage> {
     // The margin keeps rounding errors from adding a row.
     let pixels = |points: f64| (points * scale - 1e-6).ceil().max(1.0);
     let (width, height) = (pixels(width), pixels(height));
@@ -83,7 +140,7 @@ pub fn image_size(width: f64, height: f64, scale: f64) -> Result<(u16, u16), Ima
     if fits {
         Ok((width as u16, height as u16))
     } else {
-        Err(ImageTooLarge)
+        Err(NoImage::TooLarge)
     }
 }
 
@@ -130,8 +187,8 @@ mod tests {
             (0.0, 0.0, f64::INFINITY),
         ] {
             let size = image_size(width, height, scale);
-            assert_eq!(size, Err(ImageTooLarge), "{width} {height} {scale}");
+            assert_eq!(size, Err(NoImage::TooLarge), "{width} {height} {scale}");
         }
-        assert!(!ImageTooLarge.to_string().is_empty());
+        assert!(!NoImage::TooLarge.to_string().is_empty());
     }
 }
