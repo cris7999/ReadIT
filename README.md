@@ -7,6 +7,7 @@ en Windows y Linux.
 > y se maneja con el teclado o con el ratón, con miniaturas, índice, enlaces,
 > búsqueda, copia de texto y pantalla completa. Abre archivos con contraseña, y
 > guarda copias cifradas o firmadas.
+> Próximo: M7, que no falte nada en la página ([plan](docs/M7.md)).
 
 ## Arquitectura
 
@@ -34,6 +35,7 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
 | M4 | Texto y fuentes incrustadas |
 | M5 | Imágenes |
 | M6 | Rendimiento: paralelismo, caché, memoria, medidas ([los mosaicos no hicieron falta](docs/M6.md)) |
+| M7 | Degradados, patrones y máscaras ([plan](docs/M7.md)) |
 
 ## Pendiente
 
@@ -46,8 +48,8 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
   comprueba las firmas que ya tiene un archivo.
 - **Formularios:** no se pueden rellenar, y no se ven los campos que no traen su
   propio dibujo.
-- **Dibujo:** patrones, sombreados y máscaras; `readit render` avisa si faltan en una
-  página. Los colores de imprenta son los de una prensa corriente, sin mirar el
+- **Dibujo:** patrones, degradados y máscaras ([M7](docs/M7.md)); `readit render` avisa si
+  faltan en una página. Los colores de imprenta son los de una prensa corriente, sin mirar el
   perfil ICC del archivo. No se usan las funciones de transferencia, y un grupo con
   mezclas dentro se mezcla aparte aunque debiera hacerlo con el fondo.
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
@@ -154,6 +156,7 @@ con un hilo para cada franja de la página.
 - [Glosario del dominio](docs/GLOSSARY.md)
 - [Calidad: puerta de la CI y herramientas](docs/QUALITY.md)
 - [M6: medidas de rendimiento y tareas](docs/M6.md)
+- [M7: próximos pasos](docs/M7.md)
 
 ## Licencia
 
