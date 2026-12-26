@@ -4,6 +4,7 @@ mod pictures;
 
 use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -44,6 +45,16 @@ const MAX_PICTURE_PIXELS: usize = 256 << 20;
 const MIN_BAND: usize = 64;
 /// Fewer items than this are not worth another thread.
 const MIN_ITEMS: usize = 256;
+/// A page that needs more memory than this is painted little by little: that
+/// is slower, so it is much more than what real pages need.
+const BATCH: usize = 256 << 20;
+/// A page with more items than this is split before they are prepared.
+const MAX_WHOLE: usize = 64 << 10;
+/// The memory that painting takes, about, as measured: for each item, for each
+/// segment of its path, and for each pixel that the path goes through.
+const ITEM_BYTES: usize = 400;
+const SEGMENT_BYTES: usize = 50;
+const PIXEL_BYTES: f64 = 10.0;
 
 /// Keeps its memory from one page to the next.
 #[derive(Default)]
@@ -64,6 +75,19 @@ impl Rasterizer for VelloCpu {
         scale: f64,
         area: Area,
     ) -> Result<Image, ImageTooLarge> {
+        self.render_in_batches(list, scale, area, BATCH)
+    }
+}
+
+impl VelloCpu {
+    /// Draws `area` in batches that take about `batch` bytes.
+    fn render_in_batches(
+        &mut self,
+        list: &DisplayList,
+        scale: f64,
+        area: Area,
+        batch: usize,
+    ) -> Result<Image, ImageTooLarge> {
         if !area.can_be_drawn(scale) {
             return Err(ImageTooLarge);
         }
@@ -76,7 +100,7 @@ impl Rasterizer for VelloCpu {
             -f64::from(area.left),
             -f64::from(area.top),
         ]);
-        let steps = Plan::new(list, page, (width, height)).steps(list);
+        let plan = Plan::new(list, page, (width, height));
         let rows = usize::from(height)
             // With more bands than threads, what is in several costs more.
             .div_ceil(rayon::current_num_threads())
@@ -88,19 +112,37 @@ impl Rasterizer for VelloCpu {
         if self.bands.len() < count {
             self.bands.resize_with(count, || None);
         }
-        let bands = self
-            .bands
-            .par_iter_mut()
-            .zip(rgba.par_chunks_mut(row * rows));
-        bands.enumerate().for_each(|(i, (band, pixels))| {
-            // Both fit, since they are at most the height.
-            let height = (pixels.len() / row) as u16;
-            let band = band.get_or_insert_with(|| Band {
-                context: RenderContext::new(width, height),
-                resources: Resources::default(),
+        let mut paint = |steps: &[Step], below: TargetInit| {
+            let bands = self
+                .bands
+                .par_iter_mut()
+                .zip(rgba.par_chunks_mut(row * rows));
+            bands.enumerate().for_each(|(i, (band, pixels))| {
+                // Both fit, since they are at most the height.
+                let height = (pixels.len() / row) as u16;
+                let band = band.get_or_insert_with(|| Band {
+                    context: RenderContext::new(width, height),
+                    resources: Resources::default(),
+                });
+                let top = (i * rows) as f64;
+                band.paint(steps, top, (width, height), pixels, below);
             });
-            band.paint(&steps, (i * rows) as f64, (width, height), pixels);
-        });
+        };
+        let white = TargetInit::Clear(AlphaColor::WHITE);
+        // Almost every page is painted at once. To weigh the items while they
+        // are prepared costs less than to do it before.
+        let whole = (list.items.len() <= MAX_WHOLE)
+            .then(|| plan.steps(list, &Batch::whole(&list.items)))
+            .filter(|steps| steps.iter().map(|step| step.weight).sum::<usize>() <= batch);
+        if let Some(steps) = whole {
+            paint(&steps, white);
+        } else {
+            let mut below = white;
+            for batch in plan.batches(&list.items, batch) {
+                paint(&plan.steps(list, &batch), below);
+                below = TargetInit::SrcOver;
+            }
+        }
         Ok(Image {
             width,
             height,
@@ -110,8 +152,16 @@ impl Rasterizer for VelloCpu {
 }
 
 impl Band {
-    /// Draws what falls in the band that starts at the row `top`.
-    fn paint(&mut self, steps: &[Step], top: f64, size: (u16, u16), pixels: &mut [u8]) {
+    /// Draws what falls in the band that starts at the row `top`, over what
+    /// is `below`.
+    fn paint(
+        &mut self,
+        steps: &[Step],
+        top: f64,
+        size: (u16, u16),
+        pixels: &mut [u8],
+        below: TargetInit,
+    ) {
         let (width, height) = size;
         self.context.reset_with(ResetOptions {
             size: Some(size),
@@ -133,7 +183,7 @@ impl Band {
         };
         self.context.flush();
         let settings = RasterizerSettings {
-            target_init: TargetInit::Clear(AlphaColor::WHITE),
+            target_init: below,
             ..RasterizerSettings::default()
         };
         self.context
@@ -200,10 +250,98 @@ impl Band {
     }
 }
 
+/// Items that are painted together, with their clips balanced.
+#[derive(Debug, PartialEq)]
+struct Batch {
+    /// The clips opened before, that are still open.
+    clips: Vec<usize>,
+    items: Range<usize>,
+    /// How many clips are open at the end.
+    open: usize,
+}
+
+impl Batch {
+    /// All of `items`, that leave no clips open.
+    fn whole(items: &[Item]) -> Self {
+        Self {
+            clips: Vec::new(),
+            items: 0..items.len(),
+            open: 0,
+        }
+    }
+}
+
+/// The path of an item, if it has one.
+fn shape(item: &Item) -> Option<&Shape> {
+    match item {
+        Item::Fill { shape, .. }
+        | Item::Glyph { shape, .. }
+        | Item::Stroke { shape, .. }
+        | Item::Clip { shape, .. } => Some(shape),
+        _ => None,
+    }
+}
+
+fn segments(shape: &Shape) -> usize {
+    shape.path.segments().len()
+}
+
+/// Splits `items`, that have these `weights`, in batches of about `size`. There
+/// is at least one. What is in a group stays together, and so does a page that
+/// mixes colors: in another batch they would not mix with what is below.
+fn batches(items: &[Item], weights: &[usize], size: usize) -> Vec<Batch> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut reopened = Vec::new();
+    // The open clips, with their weight, and the weight of them all.
+    let mut clips: Vec<(usize, usize)> = Vec::new();
+    let mut clips_weight = 0;
+    let mut groups = 0usize;
+    let mut weight = 0;
+    let mut can_split = true;
+    for (i, (item, own)) in items.iter().zip(weights).enumerate() {
+        // Opening the clips again must not cost more than the rest.
+        if groups == 0 && can_split && weight >= size.max(clips_weight) {
+            let open: Vec<usize> = clips.iter().map(|(clip, _)| *clip).collect();
+            batches.push(Batch {
+                clips: std::mem::replace(&mut reopened, open),
+                items: start..i,
+                open: clips.len(),
+            });
+            (start, weight) = (i, 0);
+        }
+        weight += own;
+        match item {
+            Item::Clip { .. } => {
+                clips.push((i, *own));
+                clips_weight += own;
+            }
+            Item::Unclip => clips_weight -= clips.pop().map_or(0, |(_, own)| own),
+            Item::Group { blend, .. } => {
+                can_split &= groups > 0 || *blend == Blend::Normal;
+                groups += 1;
+            }
+            Item::EndGroup => groups = groups.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if !can_split {
+        return vec![Batch::whole(items)];
+    }
+    batches.push(Batch {
+        clips: reopened,
+        items: start..items.len(),
+        open: clips.len(),
+    });
+    batches
+}
+
 /// An item ready to be drawn, in pixels.
 struct Step {
     /// Nothing is drawn out of it. `None` for what has no place.
     bounds: Option<Rect>,
+    /// About how many bytes painting it takes.
+    weight: usize,
     blend: Blend,
     action: Action,
 }
@@ -259,6 +397,9 @@ enum Action {
 struct Plan {
     /// From the page to the pixels.
     page: Matrix,
+    /// The width and the height of what is drawn, together: no line goes
+    /// through more pixels.
+    reach: f64,
     /// The items whose dashes would be too many to be drawn one by one.
     too_dashed: HashSet<usize>,
     /// The pictures of this page, ready to be painted.
@@ -295,16 +436,42 @@ impl Plan {
         };
         Self {
             page,
+            reach: f64::from(size.0) + f64::from(size.1),
             too_dashed,
             pixmaps: sources.into_par_iter().map(pixmap).collect(),
         }
     }
 
-    fn steps(&self, list: &DisplayList) -> Vec<Step> {
-        let items = list.items.par_iter().enumerate().with_min_len(MIN_ITEMS);
+    /// Splits `items` in batches that take about `size` bytes.
+    fn batches(&self, items: &[Item], size: usize) -> Vec<Batch> {
+        let weights = items.par_iter().with_min_len(MIN_ITEMS);
+        let weights: Vec<usize> = weights.map(|item| self.weight(item)).collect();
+        batches(items, &weights, size)
+    }
+
+    /// About how many bytes painting `item` takes.
+    fn weight(&self, item: &Item) -> usize {
+        let Some(shape) = shape(item) else {
+            return ITEM_BYTES;
+        };
+        let segments = segments(shape);
+        let length = rough_length(&shape.path) * shape.transform.then(&self.page).scale();
+        let pixels = length.min(self.reach * segments as f64);
+        ITEM_BYTES + segments * SEGMENT_BYTES + (pixels * PIXEL_BYTES) as usize
+    }
+
+    fn steps(&self, list: &DisplayList, batch: &Batch) -> Vec<Step> {
+        let clips = batch.clips.par_iter().copied();
+        let items = clips.chain(batch.items.clone()).with_min_len(MIN_ITEMS);
         let mut steps: Vec<Step> = items
-            .filter_map(|(i, item)| self.step(i, item, lone_blend(&list.items, i)?))
+            .filter_map(|i| self.step(i, &list.items[i], lone_blend(&list.items, i)?))
             .collect();
+        steps.extend((0..batch.open).map(|_| Step {
+            bounds: None,
+            weight: ITEM_BYTES,
+            blend: Blend::Normal,
+            action: Action::Unclip,
+        }));
         let mut open = Vec::new();
         for i in 0..steps.len() {
             match steps[i].action {
@@ -358,6 +525,7 @@ impl Plan {
         };
         Some(Step {
             bounds,
+            weight: self.weight(item),
             blend,
             action,
         })
@@ -643,6 +811,23 @@ fn bounds(path: &[PathEl]) -> Option<Rect> {
             bounds.union_pt(point)
         }),
     )
+}
+
+/// The columns and rows that a path goes through, but for the lines that close
+/// it: something like its length, and much faster.
+fn rough_length(path: &Path) -> f64 {
+    let mut length = 0.0;
+    let mut pen = Point::new(0.0, 0.0);
+    for segment in path.segments() {
+        let (is_drawn, end) = match *segment {
+            Segment::Move(point) => (0.0, point),
+            Segment::Line(point) | Segment::Curve(_, _, point) => (1.0, point),
+            Segment::Close => continue,
+        };
+        length += is_drawn * ((end.x - pen.x).abs() + (end.y - pen.y).abs());
+        pen = end;
+    }
+    length
 }
 
 /// The length of the lines and of the control lines of the curves: never
@@ -1458,5 +1643,159 @@ mod tests {
             let most = difference.map(|(a, b)| a.abs_diff(*b)).max();
             assert!(most <= Some(1), "{most:?} from the row {top}");
         }
+    }
+
+    fn clip(shape: Shape) -> Item {
+        Item::Clip {
+            shape,
+            rule: FillRule::NonZero,
+        }
+    }
+
+    fn group(blend: Blend) -> Item {
+        Item::Group { alpha: 0.5, blend }
+    }
+
+    #[test]
+    fn batches_are_not_seen() {
+        let half = |red| Color {
+            red,
+            alpha: 0.4,
+            ..BLACK
+        };
+        let slanted = |x| line((x, 0.0), (x + 7.0, 150.0));
+        let photo = picture((2, 2), vec![250, 0, 0, 0, 250, 0, 0, 0, 250, 9, 9, 9], None);
+        let items = |blend| {
+            vec![
+                fill(slanted(1.0), half(0.3)),
+                stroke(slanted(3.0), wide(5.3)),
+                clip(rect(2.5, 3.5, 30.2, 130.3)),
+                fill(rect(1.0, 1.0, 20.5, 90.5), half(1.0)),
+                clip(slanted(4.0)),
+                clip(rect(5.3, 0.0, 20.0, 99.7)),
+                fill(rect(0.0, 0.0, 40.0, 150.0), half(0.8)),
+                Item::Unclip,
+                Item::Unclip,
+                group(blend),
+                fill(rect(4.1, 5.2, 9.0, 100.0), half(0.5)),
+                clip(rect(5.0, 9.4, 30.0, 50.0)),
+                stroke(slanted(9.0), wide(8.1)),
+                Item::Unclip,
+                Item::EndGroup,
+                show(photo.clone(), [30.0, 4.0, 3.0, 70.0, 6.0, 8.0], 0.6),
+                fill(rect(10.2, 60.0, 20.0, 80.3), half(0.2)),
+                Item::Unclip,
+                stroke(slanted(20.0), wide(2.2)),
+            ]
+        };
+        for blend in [Blend::Normal, Blend::Multiply, Blend::Difference] {
+            let list = DisplayList {
+                width: 40.0,
+                height: 150.0,
+                items: items(blend),
+                skipped: Default::default(),
+            };
+            let area = Area {
+                left: 0,
+                top: 0,
+                width: 80,
+                height: 300,
+            };
+            let mut rasterizer = VelloCpu::default();
+            let mut draw = |batch| rasterizer.render_in_batches(&list, 2.0, area, batch);
+            let whole = draw(usize::MAX).expect("small");
+            for batch in [1, 4000, 9000] {
+                let same = draw(batch).expect("small") == whole;
+                assert!(same, "{blend:?} in batches of {batch}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_is_split_where_nothing_else_changes() {
+        let dot = || fill(line((0.0, 0.0), (1.0, 1.0)), BLACK);
+        let batch = |clips: &[usize], items, open| Batch {
+            clips: clips.to_vec(),
+            items,
+            open,
+        };
+        let batches = |items: &[Item], size| {
+            let weight = |item: &Item| {
+                if matches!(item, Item::Fill { .. }) {
+                    3
+                } else {
+                    1
+                }
+            };
+            let weights: Vec<usize> = items.iter().map(weight).collect();
+            super::batches(items, &weights, size)
+        };
+        assert_eq!(batches(&[], 1), [batch(&[], 0..0, 0)]);
+        let dots = [dot(), dot(), dot()];
+        assert_eq!(batches(&dots, 9), [batch(&[], 0..3, 0)]);
+        assert_eq!(
+            batches(&dots, 6),
+            [batch(&[], 0..2, 0), batch(&[], 2..3, 0)]
+        );
+
+        let clipped = [
+            clip(line((0.0, 0.0), (1.0, 1.0))),
+            dot(),
+            dot(),
+            Item::Unclip,
+            dot(),
+        ];
+        let expected = [
+            batch(&[], 0..2, 1),
+            batch(&[0], 2..3, 1),
+            batch(&[0], 3..5, 0),
+        ];
+        assert_eq!(batches(&clipped, 2), expected);
+
+        let grouped = |blend| [dot(), group(blend), dot(), dot(), Item::EndGroup, dot()];
+        let expected = [
+            batch(&[], 0..1, 0),
+            batch(&[], 1..5, 0),
+            batch(&[], 5..6, 0),
+        ];
+        assert_eq!(batches(&grouped(Blend::Normal), 2), expected);
+        assert_eq!(batches(&grouped(Blend::Multiply), 2), [batch(&[], 0..6, 0)]);
+        // What is mixed inside a group does not see the page.
+        let inside = [
+            group(Blend::Normal),
+            group(Blend::Multiply),
+            Item::EndGroup,
+            Item::EndGroup,
+            dot(),
+        ];
+        assert_eq!(batches(&inside, 2).len(), 2);
+    }
+
+    #[test]
+    fn many_open_clips_are_not_opened_again_and_again() {
+        let mut items: Vec<Item> = (0..1000).map(|_| clip(rect(0.0, 0.0, 9.0, 9.0))).collect();
+        items.extend((0..1000).map(|_| fill(rect(0.0, 0.0, 9.0, 9.0), BLACK)));
+        let batches = batches(&items, &vec![1; items.len()], 10);
+        let painted: usize = batches
+            .iter()
+            .map(|batch| batch.clips.len() + batch.items.len())
+            .sum();
+        assert!(painted <= 3 * items.len(), "{painted}");
+    }
+    #[test]
+    fn what_crosses_the_page_weighs_more() {
+        let list = page(Vec::new());
+        let plan = |scale| Plan::new(&list, Matrix([scale, 0.0, 0.0, scale, 0.0, 0.0]), (20, 10));
+        let weight = |shape| plan(1.0).weight(&fill(shape, BLACK));
+        let short = weight(line((0.0, 0.0), (1.0, 0.0)));
+        let long = weight(line((0.0, 0.0), (20.0, 0.0)));
+        assert_eq!(short, ITEM_BYTES + 2 * SEGMENT_BYTES + 10);
+        assert_eq!(long, short + 190);
+        // What is out of the page does not count, nor numbers without sense.
+        let endless = weight(line((0.0, 0.0), (1e300, f64::MAX)));
+        assert_eq!(endless, ITEM_BYTES + 2 * SEGMENT_BYTES + 600);
+        assert_eq!(plan(1.0).weight(&Item::Unclip), ITEM_BYTES);
+        let zoomed = plan(3.0).weight(&fill(line((0.0, 0.0), (1.0, 0.0)), BLACK));
+        assert_eq!(zoomed, short + 20);
     }
 }

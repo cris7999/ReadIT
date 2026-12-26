@@ -14,13 +14,14 @@ use readit_render::vello::VelloCpu;
 /// The name, the content of a form, and how many times it is drawn.
 type Trap = (&'static str, fn() -> String, usize);
 
-const TRAPS: [Trap; 6] = [
+const TRAPS: [Trap; 7] = [
     ("letters", letters, 500),
     ("large-letters", large_letters, 200),
     ("lines", lines, 250),
     ("long-path", long_path, 500),
     ("curves", curves, 50),
     ("clips", clips, 500),
+    ("group", group, 1),
 ];
 
 fn main() {
@@ -42,9 +43,18 @@ fn main() {
         ),
         &stream("", &calls),
         &stream(
-            &format!("/Type /XObject /Subtype /Form /BBox [0 0 595 842] /Resources << {font} >>"),
+            &format!(
+                "/Subtype /Form /BBox [0 0 595 842] /Resources << {font} \
+                 /ExtGState << /Half << /ca 0.5 >> >> /XObject << /Group 6 0 R >> >>"
+            ),
             &form,
         ),
+        &stream(
+            "/Subtype /Form /Group << /S /Transparency >> \
+             /Resources << /XObject << /Lines 7 0 R >> >>",
+            &"/Lines Do ".repeat(250),
+        ),
+        &stream("/Subtype /Form", &lines()),
     ]);
     let doc = Document::from_bytes(file).expect("a good file");
     let pages = doc.pages().expect("good pages");
@@ -105,4 +115,9 @@ fn clips() -> String {
     let clips =
         places(50).map(|(x, y)| format!("q {x} {y} m 595 0 l 0 842 l W n 0 0 595 842 re f Q "));
     clips.collect()
+}
+
+/// The same as `lines`, in a group that is painted at once.
+fn group() -> String {
+    "/Half gs /Group Do".into()
 }

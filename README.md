@@ -54,8 +54,8 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
 - **Ventana:** recordar la página donde se dejó cada archivo.
 - **Páginas trampa:** hay topes de trabajo y de memoria, pero una hecha a propósito
-  con millones de letras o líneas aún puede tardar unos 25 s y ocupar más de 10 GB
-  ([M6](docs/M6.md)).
+  con millones de letras o líneas aún puede tardar más de 10 s y, si están en un grupo
+  transparente o mezclan colores, agotar la memoria ([M6](docs/M6.md)).
 - **Filtros:** Brotli.
 - **Imágenes:** `/Matte` (bordes ya
   mezclados con un fondo) y `/Interpolate` (siempre decide ReadIT).
