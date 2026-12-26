@@ -851,8 +851,9 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
-    /// The viewer in a window of 700 × 500 points that nobody sees.
+    /// The viewer in a window that nobody sees.
     struct Window {
+        size: Vec2,
         viewer: Viewer,
         ctx: Context,
         shapes: Vec<ClippedShape>,
@@ -862,13 +863,18 @@ mod tests {
 
     impl Window {
         fn open(file: &TestFile) -> Self {
+            Self::open_path(file.path(), Vec2::new(700.0, 500.0))
+        }
+
+        fn open_path(path: PathBuf, size: Vec2) -> Self {
             let mut window = Self {
+                size,
                 viewer: Viewer::default(),
                 ctx: Context::default(),
                 shapes: Vec::new(),
                 copied: None,
             };
-            window.viewer.open(file.path(), &window.ctx);
+            window.viewer.open(path, &window.ctx);
             window
         }
 
@@ -881,7 +887,7 @@ mod tests {
 
         fn frame(&mut self, events: Vec<egui::Event>) {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 events,
                 ..RawInput::default()
             };
@@ -905,6 +911,20 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(20), "{}", self.text());
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        /// How many milliseconds pass until all in sight is drawn, after going
+        /// to a page.
+        fn time_to_go(&mut self, page: usize) -> f64 {
+            let start = Instant::now();
+            if let State::Open(file) = &mut self.viewer.state {
+                file.go_to_page(page);
+            }
+            // The page moves in this frame.
+            self.frame(Vec::new());
+            let moving = start.elapsed().as_secs_f64() * 1000.0;
+            let time = self.time(|window| window.shows(page));
+            time.map_or(f64::INFINITY, |time| moving + time)
         }
 
         /// Presses a key and lets the window settle.
@@ -1026,11 +1046,40 @@ mod tests {
                 return false;
             };
             let wishes = file.drawings.wishes();
-            let is_drawn = |wish: &Wish| {
-                let drawn = file.drawings.drawn(wish.page, wish.slot());
-                drawn.is_some_and(|(drawn, _)| drawn == *wish)
+            !wishes.is_empty() && wishes.iter().all(|wish| Self::has(file, wish))
+        }
+
+        fn has(file: &OpenFile, wish: &Wish) -> bool {
+            let drawn = file.drawings.drawn(wish.page, wish.slot());
+            drawn.is_some_and(|(drawn, _)| drawn == *wish)
+        }
+
+        /// Whether `page` is in sight, and all that is in sight is drawn.
+        fn shows(&self, page: usize) -> bool {
+            let State::Open(file) = &self.viewer.state else {
+                return false;
             };
-            !wishes.is_empty() && wishes.iter().all(is_drawn)
+            let seen = file.view.visible_pages(&file.layout);
+            let wishes = file.drawings.wishes().iter();
+            let mut wishes = wishes.filter(|wish| seen.contains(&wish.page));
+            seen.contains(&page) && wishes.all(|wish| Self::has(file, wish))
+        }
+
+        /// How many milliseconds pass until `ready`. `None` if the file does
+        /// not open, or if it takes too long.
+        fn time(&mut self, ready: impl Fn(&Self) -> bool) -> Option<f64> {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                self.frame(Vec::new());
+                if ready(self) {
+                    return Some(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                if let State::Failed(_) | State::Locked(..) = self.viewer.state {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            None
         }
 
         fn text(&self) -> String {
@@ -1600,6 +1649,7 @@ mod tests {
         assert!(window.text().contains("InvalidHeader"), "{}", window.text());
         assert!(window.text().contains("Abrir PDF"));
         let mut empty = Window {
+            size: Vec2::new(700.0, 500.0),
             viewer: Viewer::default(),
             ctx: Context::default(),
             shapes: Vec::new(),
@@ -1626,5 +1676,43 @@ mod tests {
         }
         window.press_zoom_modes();
         assert!(window.file().drawings.wishes().is_empty());
+    }
+
+    /// Prints the milliseconds until all in sight is drawn, for each file of
+    /// the folder `CORPUS`: after opening it, after going to the next page once
+    /// the window rests, after going to a page far from it, and after going to
+    /// each page as soon as the one before is seen.
+    #[test]
+    #[ignore = "it measures real files, for scripts/window.sh"]
+    fn times_of_real_files() {
+        let folder = std::env::var_os("CORPUS").expect("a folder in CORPUS");
+        let files = std::fs::read_dir(folder).expect("a folder in CORPUS");
+        let mut paths: Vec<PathBuf> = files.flatten().map(|file| file.path()).collect();
+        paths.retain(|path| path.extension().is_some_and(|extension| extension == "pdf"));
+        paths.sort();
+        for path in paths {
+            // So that the disk does not count.
+            std::fs::read(&path).expect("a file that can be read");
+            let name = path.file_name().unwrap_or_default().to_owned();
+            let name = name.to_string_lossy();
+            let mut window = Window::open_path(path, Vec2::new(1000.0, 800.0));
+            let Some(time) = window.time(|window| window.shows(0)) else {
+                continue;
+            };
+            println!("\nopen\t{time:.2}\t{name}");
+            let count = window.file().layout.page_count();
+            if count > 1 && window.time(Window::is_drawn).is_some() {
+                println!("next\t{:.2}\t{name}", window.time_to_go(1));
+            }
+            if count > 4 && window.time(Window::is_drawn).is_some() {
+                println!("far\t{:.2}\t{name}", window.time_to_go(count - 1));
+                window.time_to_go(0);
+                for page in 1..count.min(50) {
+                    println!("hurry\t{:.2}\t{name} {}", window.time_to_go(page), page + 1);
+                }
+            }
+            // The next file does not share the processor with this one.
+            window.time(Window::is_drawn);
+        }
     }
 }
