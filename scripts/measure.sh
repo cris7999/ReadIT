@@ -2,7 +2,9 @@
 # Compares the files here with another version, the last commit unless told,
 # with real files and with pages made to be slow: `scripts/measure.sh main`.
 # It fails if a pixel or a letter changes. docs/M6.md tells where the files
-# come from; the variable CORPUS says where they are.
+# come from; the variable CORPUS says where they are. With QUICK=1 it runs them
+# once and leaves out the slow pages: enough to see if something changes, but
+# not to tell small differences of time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -12,32 +14,43 @@ examples=crates/readit-render/examples
 work=$(mktemp -d)
 trap 'git worktree remove --force "$work/base"; rm -rf "$work"' EXIT
 git worktree add --quiet --detach "$work/base" "$base"
-# Both measure the same, though the other version measured something else.
-mkdir -p "$work/base/$examples"
-cp "$examples"/*.rs "$work/base/$examples/"
+build_base() {
+  cargo build --quiet --release -p readit-render --example corpus --example traps \
+    --manifest-path "$work/base/Cargo.toml" --target-dir target/speed
+}
 
 cargo build --quiet --release -p readit-render --example corpus --example traps
-cargo build --quiet --release -p readit-render --example corpus --example traps \
-  --manifest-path "$work/base/Cargo.toml" --target-dir target/speed
+# Both measure the same, though the other version measured something else;
+# unless these examples use what it does not have.
+mkdir -p "$work/base/$examples"
+cp "$examples"/*.rs "$work/base/$examples/"
+if ! build_base 2>/dev/null; then
+  git -C "$work/base" checkout --quiet -- "$examples"
+  build_base
+fi
 
+rounds=3
+if [ -n "${QUICK:-}" ]; then rounds=1; fi
 # By turns, and one at a time: they use every core.
-for _ in 1 2 3; do
+for _ in $(seq "$rounds"); do
   target/speed/release/examples/corpus "$corpus" >>"$work/before"
   target/release/examples/corpus "$corpus" >>"$work/now"
 done
 
-# No more than 6 GB: without a limit, one of them could leave the machine
-# without memory.
-traps() {
-  ulimit -v 6000000
-  for name in $("$1/traps"); do
-    timeout 60 "$1/traps" "$name" 2>/dev/null || echo "$name failed failed failed"
+if [ -z "${QUICK:-}" ]; then
+  # No more than 6 GB: without a limit, one of them could leave the machine
+  # without memory.
+  traps() {
+    ulimit -v 6000000
+    for name in $("$1/traps"); do
+      timeout 60 "$1/traps" "$name" 2>/dev/null || echo "$name failed failed failed"
+    done
+  }
+  for _ in 1 2; do
+    (traps target/speed/release/examples) >>"$work/traps-before"
+    (traps target/release/examples) >>"$work/traps-now"
   done
-}
-for _ in 1 2; do
-  (traps target/speed/release/examples) >>"$work/traps-before"
-  (traps target/release/examples) >>"$work/traps-now"
-done
+fi
 
 # The best time of each page, and their sum.
 awk '
@@ -61,6 +74,7 @@ awk '
     exit failed > 0
   }' "$work/before" "$work/now" && same=true || same=false
 
+if [ -n "${QUICK:-}" ]; then $same; exit; fi
 awk '
   FNR == 1 { file++ }
   !($1 in seen) { seen[$1]; names[++count] = $1 }
