@@ -8,7 +8,7 @@ mod program;
 mod simple;
 mod standard;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use readit_core::object::{Dictionary, Object};
 
 use crate::dict::{entry, sub_dictionary};
 use crate::geometry::{Path, Point};
+use crate::kept::Weigh;
 use crate::layers::Layers;
 use composite::CompositeFont;
 pub(crate) use drawn::DrawnFont;
@@ -40,7 +41,15 @@ pub(crate) struct OutlinedFont {
     /// Bytes of the font file.
     pub(crate) file_size: usize,
     outlines: RefCell<HashMap<GlyphId, Arc<Path>>>,
+    /// Bytes of the outlines.
+    outlines_size: Cell<usize>,
 }
+
+/// The bytes of a font apart from what is counted: tables for 256 codes and
+/// the like.
+const FONT_SIZE: usize = 16 << 10;
+/// The bytes of an outline apart from its segments.
+const OUTLINE_SIZE: usize = 100;
 
 enum Codes {
     Simple(SimpleFont),
@@ -126,6 +135,7 @@ impl OutlinedFont {
             is_exact: source.is_exact,
             file_size,
             outlines: RefCell::default(),
+            outlines_size: Cell::new(0),
         })
     }
 
@@ -149,10 +159,35 @@ impl OutlinedFont {
     /// The shape of `glyph`, for text of size 1.
     pub(crate) fn outline(&self, glyph: GlyphId) -> Arc<Path> {
         let mut outlines = self.outlines.borrow_mut();
-        let outline = outlines
-            .entry(glyph)
-            .or_insert_with(|| Arc::new(self.program.outline(glyph)));
-        outline.clone()
+        let read = || {
+            let outline = self.program.outline(glyph);
+            let size = OUTLINE_SIZE + size_of_val(outline.segments());
+            self.outlines_size.set(self.outlines_size.get() + size);
+            Arc::new(outline)
+        };
+        outlines.entry(glyph).or_insert_with(read).clone()
+    }
+}
+
+impl Weigh for Option<Rc<Font>> {
+    fn weight(&self) -> usize {
+        match self.as_deref() {
+            None => 0,
+            Some(Font::Drawn(font)) => FONT_SIZE + font.size(),
+            Some(Font::Outlined(font)) => {
+                let codes = match &font.codes {
+                    Codes::Simple(_) => 0,
+                    Codes::Composite(codes) => codes.size(),
+                };
+                FONT_SIZE + font.file_size + codes + font.outlines_size.get()
+            }
+        }
+    }
+}
+
+impl Weigh for Rc<Meanings> {
+    fn weight(&self) -> usize {
+        FONT_SIZE + self.size()
     }
 }
 
