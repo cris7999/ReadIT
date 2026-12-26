@@ -843,7 +843,7 @@ fn show_drop_hint(ui: &Ui) {
 mod tests {
     use super::*;
     use crate::layout::GAP;
-    use crate::open_file::{MIN_ZOOM, ZOOM_STEP};
+    use crate::open_file::{ACTUAL_SIZE, MIN_ZOOM, ZOOM_STEP};
     use crate::test_file::TestFile;
     use crate::view::{Part, Slot, Wish};
     use eframe::egui::{PointerButton, RawInput, Shape, epaint::ClippedShape};
@@ -854,6 +854,8 @@ mod tests {
     /// The viewer in a window that nobody sees.
     struct Window {
         size: Vec2,
+        /// Most pixels of a side of a drawing, if it is not what egui says.
+        max_side: Option<usize>,
         viewer: Viewer,
         ctx: Context,
         shapes: Vec<ClippedShape>,
@@ -869,6 +871,7 @@ mod tests {
         fn open_path(path: PathBuf, size: Vec2) -> Self {
             let mut window = Self {
                 size,
+                max_side: None,
                 viewer: Viewer::default(),
                 ctx: Context::default(),
                 shapes: Vec::new(),
@@ -888,6 +891,7 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                max_texture_side: self.max_side,
                 events,
                 ..RawInput::default()
             };
@@ -916,14 +920,21 @@ mod tests {
         /// How many milliseconds pass until all in sight is drawn, after going
         /// to a page.
         fn time_to_go(&mut self, page: usize) -> f64 {
+            self.time_after(|viewer, _| {
+                if let State::Open(file) = &mut viewer.state {
+                    file.go_to_page(page);
+                }
+            })
+        }
+
+        /// The same after a change of what is in sight.
+        fn time_after(&mut self, change: impl FnOnce(&mut Viewer, &Context)) -> f64 {
             let start = Instant::now();
-            if let State::Open(file) = &mut self.viewer.state {
-                file.go_to_page(page);
-            }
+            change(&mut self.viewer, &self.ctx);
             // The page moves in this frame.
             self.frame(Vec::new());
             let moving = start.elapsed().as_secs_f64() * 1000.0;
-            let time = self.time(|window| window.shows(page));
+            let time = self.time(|window| window.shows(window.file().current_page()));
             time.map_or(f64::INFINITY, |time| moving + time)
         }
 
@@ -1650,6 +1661,7 @@ mod tests {
         assert!(window.text().contains("Abrir PDF"));
         let mut empty = Window {
             size: Vec2::new(700.0, 500.0),
+            max_side: None,
             viewer: Viewer::default(),
             ctx: Context::default(),
             shapes: Vec::new(),
@@ -1680,8 +1692,9 @@ mod tests {
 
     /// Prints the milliseconds until all in sight is drawn, for each file of
     /// the folder `CORPUS`: after opening it, after going to the next page once
-    /// the window rests, after going to a page far from it, and after going to
-    /// each page as soon as the one before is seen.
+    /// the window rests, after going to a page far from it, after going to
+    /// each page as soon as the one before is seen, and with more and more zoom
+    /// and then moving down the page, without a rest either.
     #[test]
     #[ignore = "it measures real files, for scripts/window.sh"]
     fn times_of_real_files() {
@@ -1690,12 +1703,14 @@ mod tests {
         let mut paths: Vec<PathBuf> = files.flatten().map(|file| file.path()).collect();
         paths.retain(|path| path.extension().is_some_and(|extension| extension == "pdf"));
         paths.sort();
-        for path in paths {
+        for (index, path) in paths.into_iter().enumerate() {
             // So that the disk does not count.
             std::fs::read(&path).expect("a file that can be read");
             let name = path.file_name().unwrap_or_default().to_owned();
             let name = name.to_string_lossy();
             let mut window = Window::open_path(path, Vec2::new(1000.0, 800.0));
+            // As in the real window.
+            window.max_side = Some(8192);
             let Some(time) = window.time(|window| window.shows(0)) else {
                 continue;
             };
@@ -1709,6 +1724,20 @@ mod tests {
                 window.time_to_go(0);
                 for page in 1..count.min(50) {
                     println!("hurry\t{:.2}\t{name} {}", window.time_to_go(page), page + 1);
+                }
+            }
+            // It takes longer, so not with all the short files.
+            if count > 4 || index % 10 == 0 {
+                window.time_to_go(count / 2);
+                for (kind, command, times) in [
+                    ("zoom", Command::ZoomIn, 6),
+                    ("move", Command::ScreenDown, 8),
+                ] {
+                    for _ in 0..times {
+                        let time = window.time_after(|viewer, ctx| viewer.run(command, ctx));
+                        let zoom = window.file().view.zoom / ACTUAL_SIZE * 100.0;
+                        println!("{kind}\t{time:.2}\t{name} {zoom:.0} %");
+                    }
                 }
             }
             // The next file does not share the processor with this one.

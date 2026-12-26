@@ -3,11 +3,10 @@
 Lector de PDF escrito desde cero en Rust, pensado para un rendimiento muy alto
 en Windows y Linux.
 
-> Estado: **M5 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
+> Estado: **M6 — hecho**. La ventana abre un PDF, muestra su texto y sus imágenes,
 > y se maneja con el teclado o con el ratón, con miniaturas, índice, enlaces,
 > búsqueda, copia de texto y pantalla completa. Abre archivos con contraseña, y
 > guarda copias cifradas o firmadas.
-> En marcha: M6, el rendimiento.
 
 ## Arquitectura
 
@@ -34,7 +33,7 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
 | M3 | Ventana con egui: desplazamiento y zoom |
 | M4 | Texto y fuentes incrustadas |
 | M5 | Imágenes |
-| M6 | Rendimiento: paralelismo, mosaicos, caché, benchmarks |
+| M6 | Rendimiento: paralelismo, caché, memoria, medidas ([los mosaicos no hicieron falta](docs/M6.md)) |
 
 ## Pendiente
 
@@ -54,8 +53,10 @@ detrás de interfaces que permiten sustituirlos. Uno de ellos lleva cambios y es
 - **Capas:** las que solo se ven en pantalla o al imprimir (`/Usage`).
 - **Ventana:** recordar la página donde se dejó cada archivo.
 - **Páginas trampa:** hay topes de trabajo y de memoria, pero una hecha a propósito
-  con millones de letras o líneas aún puede tardar más de 10 s y, si están en un grupo
-  transparente o mezclan colores, agotar la memoria ([M6](docs/M6.md)).
+  con millones de letras o líneas aún puede tardar más de 10 s y ocupar 1 GB o más
+  ([M6](docs/M6.md)).
+- **Zoom:** al acercar, a veces la página se desliza sola unos píxeles durante un
+  segundo.
 - **Filtros:** Brotli.
 - **Imágenes:** `/Matte` (bordes ya
   mezclados con un fondo) y `/Interpolate` (siempre decide ReadIT).
