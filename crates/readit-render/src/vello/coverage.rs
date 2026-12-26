@@ -9,24 +9,29 @@ use vello_cpu::kurbo::{
 };
 use vello_cpu::peniko::Fill;
 
+use crate::rasterizer::Stop;
+
 /// How far, in pixels, a curve may be from its lines: as in vello_cpu.
 const TOLERANCE: f64 = 0.25;
 /// The line of a longer path is found in pieces of about this many segments.
 const PIECE: usize = 256;
 
 /// The pixels of a band, before the rule that says what is inside.
-pub(super) struct Coverage {
+pub(super) struct Coverage<'a> {
     size: (u16, u16),
     /// How much each pixel adds to the ones on its right, by rows, with two
     /// more at the end of each one for what is out.
     changes: Vec<f32>,
+    /// Once it is on, nothing else is added.
+    stop: &'a Stop<'a>,
 }
 
-impl Coverage {
-    pub(super) fn new(size: (u16, u16)) -> Self {
+impl<'a> Coverage<'a> {
+    pub(super) fn new(size: (u16, u16), stop: &'a Stop) -> Self {
         Self {
             size,
             changes: vec![0.0; (usize::from(size.0) + 2) * usize::from(size.1)],
+            stop,
         }
     }
 
@@ -35,6 +40,9 @@ impl Coverage {
         let mut start = Point::ZERO;
         let mut pen = start;
         for element in path {
+            if self.stop.is_on() {
+                return;
+            }
             let end = match element {
                 PathEl::MoveTo(point) => {
                     self.line(pen, start);
@@ -241,8 +249,8 @@ fn both(a: u8, b: u8) -> u8 {
 /// Finds the shape of a line in pieces. They are cut in the middle of a
 /// segment, without a cap: there, the end of a piece and the start of the next
 /// one go through the same points in opposite directions, and add nothing.
-struct Pieces<'a> {
-    coverage: &'a mut Coverage,
+struct Pieces<'a, 'b> {
+    coverage: &'a mut Coverage<'b>,
     /// Without dashes.
     stroke: &'a Stroke,
     place: Affine,
@@ -259,7 +267,7 @@ struct Pieces<'a> {
     pen: Point,
 }
 
-impl Pieces<'_> {
+impl Pieces<'_, '_> {
     fn add(&mut self, element: PathEl) {
         let segment = match element {
             PathEl::MoveTo(point) => {
@@ -344,7 +352,7 @@ impl Pieces<'_> {
         let reach = self.stroke.width * self.stroke.miter_limit.max(2.0);
         let bounds = piece.control_box().inflate(reach, reach);
         let bounds = self.place.transform_rect_bbox(bounds);
-        if piece.is_empty() || !self.coverage.is_seen(&bounds) {
+        if piece.is_empty() || !self.coverage.is_seen(&bounds) || self.coverage.stop.is_on() {
             return;
         }
         let stroke = Stroke {
